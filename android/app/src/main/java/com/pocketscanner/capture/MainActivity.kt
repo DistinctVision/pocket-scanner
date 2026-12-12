@@ -964,6 +964,7 @@ internal fun SettingsPanel(
     var minSize by remember { mutableIntStateOf(applied.minSize) }
     var levels by remember { mutableIntStateOf(applied.pyramidLevels) }
     var depth by remember { mutableIntStateOf(applied.depthMeters.toInt()) }
+    var neuralRecovery by remember { mutableStateOf(applied.neuralRecovery) }
     var closeLoops by remember { mutableStateOf(applied.closeLoops) }
     var reviewVoxel by remember { mutableIntStateOf(applied.reviewVoxelCm) }
     var epochs by remember { mutableIntStateOf(applied.epochs) }
@@ -1032,6 +1033,14 @@ internal fun SettingsPanel(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Text("Neural tracking recovery", style = MaterialTheme.typography.labelLarge)
+            Switch(checked = neuralRecovery, onCheckedChange = { neuralRecovery = it })
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("Unscanned edge", style = MaterialTheme.typography.labelLarge)
                 Text(
@@ -1051,6 +1060,7 @@ internal fun SettingsPanel(
                         minSize = minSize,
                         pyramidLevels = levels,
                         depthMeters = depth.toFloat(),
+                        neuralRecovery = neuralRecovery,
                         reviewVoxelCm = reviewVoxel,
                         closeLoops = closeLoops,
                         epochs = epochs,

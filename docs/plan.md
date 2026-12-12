@@ -10,6 +10,23 @@ Tecno Pova 7 Pro 5G. Чип Dimensity 7300 Ultimate (MT6878): 4× Cortex-A78 @ 2
 
 Трекинг уже держит порядка 10 fps на 640×480. Ниже 5 fps не уходим. Обход — комната и возврат в уже снятую точку.
 
+### Восстановление трекинга
+
+После перехода Stella в `Lost` приложение пробует сопоставить текущий кадр с одним из последних кадров с подтверждённой позой. XFeat и LighterGlue работают локально через ONNX Runtime. XFeat извлекает до 256 признаков из серого изображения 384×288. LighterGlue строит соответствия, а PnP с RANSAC проверяет их по глубине и калибровке D435. Прошедшая проверку поза задаёт область поиска в карте Stella. Если Stella принимает релокализацию, поза публикуется обычным путём. [XFeat и LighterGlue](https://github.com/verlab/accelerated_features)
+
+Почти однородные кадры пропускаются. Отсчёт 400 мс до повторной попытки начинается с кадра с достаточным контрастом.
+
+Опция **Neural tracking recovery** в Settings → Tracking включена по умолчанию. Для сравнения с ORB можно выключить её и нажать **Apply** перед новым проходом. В журнале `pocket-slam` видны число соответствий, число инлаеров PnP, время попытки и результат Stella. Для сравнения на телефоне нужны одинаковая траектория, число успешных восстановлений, длительность потерь и FPS.
+
+Готовые модели и лицензия лежат в `android/app/src/main/assets/slam`. Чтобы повторить экспорт, используй Python 3.11 и веса с коммита `e92685f`. [Исходники и веса XFeat](https://github.com/verlab/accelerated_features/tree/e92685f57f8318b18725c5c8c0bd28c7fe188d9a)
+
+```sh
+python -m pip install torch==2.8.0 kornia==0.8.1 onnx==1.19.1 onnxscript==0.4.0 onnx-ir==0.1.9
+python tools/slam_models/export.py /path/to/accelerated_features android/app/src/main/assets/slam
+```
+
+На десктопе те же трекер и модели можно прогнать через Python на записи TUM RGB-D или сохранённом `.pscan`. [Запуск и A/B-сравнение](../tools/slam_replay/README.md)
+
 ## Захват D435
 
 Порт USB Type-C 2.0, только прямой OTG. USB 3 на этом аппарате нет. У этого экземпляра D435 нет MJPEG, рабочий профиль — color YUYV и depth Z16, 640×480 @ 30. Глубина метрическая, масштаб в BA не отпускаем. IMU телефона не используем: камера на кабеле не сидит в его системе координат. GPL (ORB-SLAM3, OpenVINS, VINS-Fusion) не линкуем. RTAB-Map, GLIM и DROID-SLAM в APK не тащим.
@@ -92,6 +109,8 @@ flowchart LR
 - `/home/alex/dev/slang` — `slangc`.
 - `/home/alex/dev/librealsense` — v2.59.1. Модуль librealsense не меняем: его `abiFilters` и `ndkVersion` остаются как есть.
 - `/home/alex/dev/stella_vslam` — 0.7.0. Свой SLAM не начинаем, stella не пересобираем без отдельной просьбы.
+
+Перед сборкой запусти `scripts/stage-slam.sh`, чтобы упаковать `libopencv_calib3d.so` как зависимость `pocket_slam`.
 
 ## Порядок
 

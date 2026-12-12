@@ -42,6 +42,7 @@ data class SlamTuning(
     val minSize: Int = 500,
     val pyramidLevels: Int = 6,
     val depthMeters: Float = 6f,
+    val neuralRecovery: Boolean = true,
 )
 
 data class KeyframePose(
@@ -91,6 +92,7 @@ class StellaTracker(
 
     @Volatile
     private var handle = 0L
+    private var neuralMatcher: NeuralMatcher? = null
     private val thread = Thread(::loop, "stella-track")
 
     init {
@@ -210,8 +212,15 @@ class StellaTracker(
         report("Loading vocabulary")
         return try {
             val vocab = vocabFile()
-            val config = writeConfig(model)
+            val chosen = tuning.get()
+            val config = writeConfig(model, chosen)
             handle = nativeStart(vocab.absolutePath, config.absolutePath)
+            if (chosen.neuralRecovery && handle != 0L) {
+                neuralMatcher = NeuralMatcher(
+                    loadAsset = { path -> context.assets.open(path).use { it.readBytes() } },
+                    onFailure = { error -> Log.w(TAG, "neural recovery unavailable", error) },
+                ).takeIf { it.prepare() }
+            }
             trackFrames = 0
             trackWindowStart = System.nanoTime()
             shownFps = 0f
@@ -259,19 +268,20 @@ class StellaTracker(
         val started = System.nanoTime()
         val state = try {
             synchronized(nativeLock) {
-            nativeFeed(
-                handle,
-                frame.color,
-                frame.width,
-                frame.height,
-                frame.stride,
-                frame.depth,
-                frame.depthW,
-                frame.depthH,
-                frame.depthStride,
-                frame.timestampSec,
-                poseBuf,
-            )
+                nativeFeed(
+                    handle,
+                    frame.color,
+                    frame.width,
+                    frame.height,
+                    frame.stride,
+                    frame.depth,
+                    frame.depthW,
+                    frame.depthH,
+                    frame.depthStride,
+                    frame.timestampSec,
+                    poseBuf,
+                    neuralMatcher,
+                )
             }
         } catch (error: Exception) {
             Log.e(TAG, "feed", error)
@@ -316,6 +326,8 @@ class StellaTracker(
             val current = handle
             handle = 0L
             if (current != 0L) nativeStop(current)
+            neuralMatcher?.close()
+            neuralMatcher = null
         }
     }
 
@@ -340,8 +352,7 @@ class StellaTracker(
         return out
     }
 
-    private fun writeConfig(model: SlamCamera): File {
-        val chosen = tuning.get()
+    private fun writeConfig(model: SlamCamera, chosen: SlamTuning): File {
         val file = File(context.filesDir, "d435.yaml")
         file.writeText(
             """
@@ -366,6 +377,8 @@ class StellaTracker(
               color_order: "Gray"
             Tracking:
               margin_local_map_projection: 10.0
+              reloc_distance_threshold: ${if (chosen.neuralRecovery) 0.6 else 0.2}
+              reloc_angle_threshold: ${if (chosen.neuralRecovery) 0.65 else 0.45}
             Preprocessing:
               min_size: ${chosen.minSize}
               depthmap_factor: ${model.depthFactor}
@@ -416,6 +429,7 @@ class StellaTracker(
         depthStride: Int,
         timestampSec: Double,
         poseOut: FloatArray,
+        matcher: NeuralMatcher?,
     ): String
 
     private external fun nativeFreeze(handle: Long)

@@ -63,12 +63,14 @@ class Capture:
                 raise ValueError(f"Unexpected PNG dimensions for frame {view.id}")
             return image.convert("RGB")
 
-    def depth(self, view: View) -> np.ndarray:
+    def raw_depth(self, view: View) -> np.ndarray:
         raw = self.archive.read(view.depth)
         if len(raw) != view.height * view.width * 2:
             raise ValueError(f"Unexpected Z16 size for frame {view.id}")
-        depth = np.frombuffer(raw, dtype="<u2").astype(np.float32) / self.depth_scale
-        return depth.reshape(view.height, view.width)
+        return np.frombuffer(raw, dtype="<u2").reshape(view.height, view.width)
+
+    def depth(self, view: View) -> np.ndarray:
+        return self.raw_depth(view).astype(np.float32) / self.depth_scale
 
     def images(self, view: View, size: tuple[int, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
         color = self.color(view)

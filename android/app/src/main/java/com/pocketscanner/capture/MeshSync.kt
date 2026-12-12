@@ -35,6 +35,7 @@ data class ScanSettings(
     val minSize: Int = 500,
     val pyramidLevels: Int = 6,
     val depthMeters: Float = 6f,
+    val neuralRecovery: Boolean = true,
     val reviewVoxelCm: Int = 8,
     val closeLoops: Boolean = true,
     val epochs: Int = 100,
@@ -50,7 +51,7 @@ data class ScanSettings(
 ) {
     val integrateHeight: Int get() = integrateWidth * 3 / 4
 
-    fun tuning(): SlamTuning = SlamTuning(minSize, pyramidLevels, depthMeters)
+    fun tuning(): SlamTuning = SlamTuning(minSize, pyramidLevels, depthMeters, neuralRecovery)
 }
 
 /**

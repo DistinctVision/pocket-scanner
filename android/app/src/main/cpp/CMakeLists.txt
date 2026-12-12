@@ -8,13 +8,13 @@ if(NOT OpenCV_DIR)
     set(OpenCV_DIR "${STELLA_PREFIX}/sdk/native/jni")
 endif()
 
-find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d)
 
 # Link the stripped copies. They live outside jniLibs: AGP packages a shared
 # library it links, and jniLibs holds only the libraries this .so does not name.
 set(SLAM_LIBS "${CMAKE_CURRENT_SOURCE_DIR}/../slam-libs/${ANDROID_ABI}")
 
-add_library(pocket_slam SHARED slam_jni.cpp refine.cpp)
+add_library(pocket_slam SHARED slam_jni.cpp slam_tracker.cpp refine.cpp neural_pose.cpp)
 target_include_directories(pocket_slam PRIVATE
     "${STELLA_PREFIX}/include"
     "${STELLA_PREFIX}/include/eigen3"
@@ -25,6 +25,7 @@ target_link_libraries(pocket_slam
     "${SLAM_LIBS}/libstella_vslam.so"
     "${SLAM_LIBS}/libopencv_imgproc.so"
     "${SLAM_LIBS}/libopencv_core.so"
+    "${SLAM_LIBS}/libopencv_calib3d.so"
     "${SLAM_LIBS}/libyaml-cpp.so"
     "${SLAM_LIBS}/libg2o_core.so"
     "${SLAM_LIBS}/libg2o_stuff.so"

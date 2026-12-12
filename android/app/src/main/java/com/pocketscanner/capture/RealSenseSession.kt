@@ -458,6 +458,7 @@ class RealSenseSession(
                     minSize = json.optInt("minSize", 500),
                     pyramidLevels = json.optInt("pyramidLevels", 6),
                     depthMeters = json.optDouble("depthMeters", 6.0).toFloat(),
+                    neuralRecovery = json.optBoolean("neuralRecovery", true),
                     reviewVoxelCm = json.optInt("reviewVoxelCm", 8),
                     closeLoops = json.optBoolean("closeLoops", true),
                     epochs = json.optInt("epochs", 100).coerceIn(1, 500),
@@ -488,6 +489,7 @@ class RealSenseSession(
         json.put("minSize", scan.minSize)
         json.put("pyramidLevels", scan.pyramidLevels)
         json.put("depthMeters", scan.depthMeters.toDouble())
+        json.put("neuralRecovery", scan.neuralRecovery)
         json.put("reviewVoxelCm", scan.reviewVoxelCm)
         json.put("closeLoops", scan.closeLoops)
         json.put("epochs", scan.epochs)
@@ -691,6 +693,7 @@ class RealSenseSession(
         }
         rs.setDevicesChangedCallback(listener)
         trackerRef = tracker
+        tracker.updateTuning(settings.get().tuning())
         val files = context.getExternalFilesDir(null)
         val dump = java.io.File(files, "mesh-dump")
         val fullFrames = java.io.File(files, "full-frames")

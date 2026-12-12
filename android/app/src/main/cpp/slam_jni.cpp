@@ -1,53 +1,59 @@
 #include <jni.h>
 
-#include <cstdio>
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <android/log.h>
-#include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "refine.h"
-#include "stella_vslam/config.h"
+#include "slam_tracker.h"
 #include "stella_vslam/data/keyframe.h"
-#include "stella_vslam/publish/frame_publisher.h"
 #include "stella_vslam/publish/map_publisher.h"
 #include "stella_vslam/system.h"
-
-#include <algorithm>
-#include <vector>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "pocket-slam", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "pocket-slam", __VA_ARGS__)
 
 namespace {
 
-struct Tracker {
-    std::shared_ptr<stella_vslam::system> slam;
-};
+using Tracker = pocket::SlamTracker;
 
-std::string state_token(const std::shared_ptr<stella_vslam::system>& slam) {
-    const std::string raw = slam->get_frame_publisher()->get_tracking_state();
-    if (raw == "Tracking") return "tracking";
-    if (raw == "Lost") return "lost";
-    if (raw == "Initializing") return "initializing";
-    return "no-pose";
+jbyteArray copy_image(JNIEnv* env, const cv::Mat& gray) {
+    auto image = env->NewByteArray(static_cast<jsize>(gray.total()));
+    if (image != nullptr) {
+        env->SetByteArrayRegion(image, 0, static_cast<jsize>(gray.total()),
+                                reinterpret_cast<const jbyte*>(gray.data));
+    }
+    return image;
 }
 
-void write_pose(JNIEnv* env, jfloatArray pose_out, const std::shared_ptr<stella_vslam::Mat44_t>& pose) {
-    if (pose_out == nullptr || env->GetArrayLength(pose_out) < 17) return;
-    jfloat packed[17] = {};
-    if (pose) {
-        packed[0] = 1.f;
-        const stella_vslam::Mat44_t& m = *pose;
-        for (int row = 0; row < 4; ++row) {
-            for (int col = 0; col < 4; ++col) {
-                packed[1 + row * 4 + col] = static_cast<float>(m(row, col));
-            }
-        }
+std::optional<std::vector<float>> match_features(
+    JNIEnv* env, jobject matcher, const cv::Mat& reference, const cv::Mat& current,
+    double reference_time) {
+    auto type = env->GetObjectClass(matcher);
+    if (type == nullptr) return std::nullopt;
+    auto method = env->GetMethodID(type, "match", "([B[BD)[F");
+    if (method == nullptr) return std::nullopt;
+    auto reference_image = copy_image(env, reference);
+    if (env->ExceptionCheck()) return std::nullopt;
+    auto current_image = copy_image(env, current);
+    if (env->ExceptionCheck()) return std::nullopt;
+    auto result = static_cast<jfloatArray>(
+        env->CallObjectMethod(matcher, method, reference_image, current_image, reference_time));
+    if (env->ExceptionCheck() || result == nullptr) return std::nullopt;
+    std::vector<float> pairs(env->GetArrayLength(result));
+    if (!pairs.empty()) env->GetFloatArrayRegion(result, 0, static_cast<jsize>(pairs.size()), pairs.data());
+    if (env->ExceptionCheck()) return std::nullopt;
+    return pairs;
+}
+
+void write_pose(JNIEnv* env, jfloatArray output, const std::array<float, 17>& pose) {
+    if (output != nullptr && env->GetArrayLength(output) >= static_cast<jsize>(pose.size())) {
+        env->SetFloatArrayRegion(output, 0, static_cast<jsize>(pose.size()), pose.data());
     }
-    env->SetFloatArrayRegion(pose_out, 0, 17, packed);
 }
 
 void throw_runtime(JNIEnv* env, const char* message) {
@@ -69,13 +75,7 @@ Java_com_pocketscanner_capture_StellaTracker_nativeStart(JNIEnv* env, jobject, j
         env->ReleaseStringUTFChars(config, config_chars);
     }
     try {
-        // Pyramid levels already run in parallel. A second OpenCV pool inside
-        // each level only fights those threads.
-        cv::setNumThreads(1);
-        auto cfg = std::make_shared<stella_vslam::config>(config_path);
-        auto tracker = std::make_unique<Tracker>();
-        tracker->slam = std::make_shared<stella_vslam::system>(cfg, vocab_path);
-        tracker->slam->startup();
+        auto tracker = std::make_unique<Tracker>(vocab_path, config_path);
         LOGI("stella started");
         return reinterpret_cast<jlong>(tracker.release());
     } catch (const std::exception& error) {
@@ -89,13 +89,13 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeFeed(
     JNIEnv* env, jobject, jlong handle, jbyteArray color, jint width, jint height, jint stride,
     jbyteArray depth, jint depth_w, jint depth_h, jint depth_stride, jdouble timestamp,
-    jfloatArray pose_out) {
+    jfloatArray pose_out, jobject matcher) {
     auto* tracker = reinterpret_cast<Tracker*>(handle);
-    if (tracker == nullptr || tracker->slam == nullptr) {
+    if (tracker == nullptr) {
         throw_runtime(env, "tracker is not running");
         return nullptr;
     }
-    write_pose(env, pose_out, nullptr);
+    write_pose(env, pose_out, {});
     if (width != depth_w || height != depth_h || width <= 0 || height <= 0) {
         return env->NewStringUTF("color and depth sizes differ");
     }
@@ -117,9 +117,31 @@ Java_com_pocketscanner_capture_StellaTracker_nativeFeed(
         cv::Mat gray;
         cv::cvtColor(yuyv, gray, cv::COLOR_YUV2GRAY_YUY2);
         cv::Mat depth_mat(depth_h, depth_w, CV_16UC1, depth_ptr, static_cast<size_t>(depth_stride));
-        const auto pose = tracker->slam->feed_RGBD_frame(gray, depth_mat, timestamp);
-        write_pose(env, pose_out, pose);
-        line = state_token(tracker->slam);
+        pocket::FeatureMatcher match;
+        if (matcher != nullptr) {
+            match = [env, matcher](const cv::Mat& reference, const cv::Mat& current, double reference_time) {
+                auto pairs = match_features(env, matcher, reference, current, reference_time);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    LOGE("neural recovery JNI failed");
+                }
+                return pairs;
+            };
+        }
+        const auto result = tracker->feed(gray, depth_mat, timestamp, match);
+        write_pose(env, pose_out, result.pose);
+        line = result.state;
+        if (!result.recovery_error.empty()) LOGE("neural recovery: %s", result.recovery_error.c_str());
+        if (result.matches >= 0) {
+            LOGI("neural recovery: %d matches, %d inliers, %.0f ms",
+                 result.matches, result.inliers, result.inference_ms);
+        }
+        if (result.just_lost) LOGI("tracking lost at %.3f s", timestamp);
+        if (result.recovered_ms) {
+            LOGI("tracking recovered via %s after %.0f ms", result.submitted_prior ? "neural prior" : "ORB",
+                 *result.recovered_ms);
+        }
+        if (result.submitted_prior) LOGI("neural recovery: Stella %s", line.c_str());
     } catch (const std::exception& error) {
         LOGE("feed: %s", error.what());
         line = error.what();
@@ -133,13 +155,13 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeCopyKeyframes(
     JNIEnv* env, jobject, jlong handle, jintArray ids, jdoubleArray times, jfloatArray poses) {
     auto* tracker = reinterpret_cast<Tracker*>(handle);
-    if (tracker == nullptr || tracker->slam == nullptr || ids == nullptr || times == nullptr || poses == nullptr) {
+    if (tracker == nullptr || ids == nullptr || times == nullptr || poses == nullptr) {
         return 0;
     }
     const jsize cap = std::min(env->GetArrayLength(ids), env->GetArrayLength(times));
     if (cap <= 0 || env->GetArrayLength(poses) < cap * 16) return 0;
     std::vector<std::shared_ptr<stella_vslam::data::keyframe>> keyframes;
-    tracker->slam->get_map_publisher()->get_keyframes(keyframes);
+    tracker->system()->get_map_publisher()->get_keyframes(keyframes);
     const int total = static_cast<int>(keyframes.size());
     const int count = std::min(total, static_cast<int>(cap));
     const int begin = total - count;
@@ -203,9 +225,9 @@ RefineTick make_tick(JNIEnv* env, jobject listener) {
 extern "C" JNIEXPORT void JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeFreeze(JNIEnv* env, jobject, jlong handle) {
     auto* tracker = reinterpret_cast<Tracker*>(handle);
-    if (tracker == nullptr || tracker->slam == nullptr) return;
+    if (tracker == nullptr) return;
     try {
-        pocket_freeze(tracker->slam.get());
+        pocket_freeze(tracker->system());
     } catch (const std::exception& error) {
         LOGE("freeze: %s", error.what());
         throw_runtime(env, error.what());
@@ -215,10 +237,10 @@ Java_com_pocketscanner_capture_StellaTracker_nativeFreeze(JNIEnv* env, jobject, 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeLocalBa(JNIEnv* env, jobject, jlong handle, jobject listener) {
     auto* tracker = reinterpret_cast<Tracker*>(handle);
-    if (tracker == nullptr || tracker->slam == nullptr) return 0;
+    if (tracker == nullptr) return 0;
     try {
         RefineTick tick = make_tick(env, listener);
-        return pocket_local_ba(tracker->slam.get(), refine_tick, &tick);
+        return pocket_local_ba(tracker->system(), refine_tick, &tick);
     } catch (const std::exception& error) {
         LOGE("local BA: %s", error.what());
         throw_runtime(env, error.what());
@@ -229,10 +251,10 @@ Java_com_pocketscanner_capture_StellaTracker_nativeLocalBa(JNIEnv* env, jobject,
 extern "C" JNIEXPORT jint JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeSearchLoops(JNIEnv* env, jobject, jlong handle, jobject listener) {
     auto* tracker = reinterpret_cast<Tracker*>(handle);
-    if (tracker == nullptr || tracker->slam == nullptr) return 0;
+    if (tracker == nullptr) return 0;
     try {
         RefineTick tick = make_tick(env, listener);
-        return pocket_search_loops(tracker->slam.get(), refine_tick, &tick);
+        return pocket_search_loops(tracker->system(), refine_tick, &tick);
     } catch (const std::exception& error) {
         LOGE("loops: %s", error.what());
         throw_runtime(env, error.what());
@@ -243,9 +265,9 @@ Java_com_pocketscanner_capture_StellaTracker_nativeSearchLoops(JNIEnv* env, jobj
 extern "C" JNIEXPORT void JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeResume(JNIEnv* env, jobject, jlong handle) {
     auto* tracker = reinterpret_cast<Tracker*>(handle);
-    if (tracker == nullptr || tracker->slam == nullptr) return;
+    if (tracker == nullptr) return;
     try {
-        pocket_resume(tracker->slam.get());
+        pocket_resume(tracker->system());
     } catch (const std::exception& error) {
         LOGE("resume: %s", error.what());
         throw_runtime(env, error.what());
@@ -259,9 +281,7 @@ Java_com_pocketscanner_capture_StellaTracker_nativeStop(JNIEnv*, jobject, jlong 
         return;
     }
     try {
-        if (tracker->slam) {
-            tracker->slam->shutdown();
-        }
+        tracker->system()->shutdown();
     } catch (const std::exception& error) {
         LOGE("stop: %s", error.what());
     }
