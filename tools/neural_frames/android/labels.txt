@@ -1,0 +1,152 @@
+person
+dog
+cat
+bird
+horse
+sheep
+cow
+elephant
+bear
+zebra
+giraffe
+bicycle
+car
+motorcycle
+airplane
+bus
+train
+truck
+boat
+traffic light
+fire hydrant
+stop sign
+parking meter
+bench
+backpack
+umbrella
+handbag
+tie
+suitcase
+frisbee
+skis
+snowboard
+ball
+kite
+baseball bat
+baseball glove
+skateboard
+surfboard
+tennis racket
+bottle
+wine glass
+cup
+mug
+fork
+knife
+spoon
+bowl
+plate
+banana
+apple
+sandwich
+orange
+broccoli
+carrot
+hot dog
+pizza
+donut
+cake
+chair
+couch
+potted plant
+bed
+dining table
+toilet
+television
+laptop
+computer mouse
+remote control
+keyboard
+cell phone
+microwave
+oven
+toaster
+sink
+refrigerator
+book
+clock
+vase
+scissors
+teddy bear
+hair dryer
+toothbrush
+cardboard box
+carton
+paper bag
+plastic bag
+shelf
+cabinet
+wardrobe
+drawer
+desk
+stool
+armchair
+lamp
+light bulb
+ceiling fan
+pillow
+blanket
+curtain
+rug
+door
+window
+mirror
+picture frame
+plant
+flowerpot
+flower
+candle
+can
+jar
+kettle
+frying pan
+coffee maker
+towel
+soap dispenser
+washing machine
+trash can
+vacuum cleaner
+computer monitor
+computer tower
+speaker
+headphones
+camera
+tripod
+tablet
+watch
+glasses
+sunglasses
+shoe
+boot
+hat
+shirt
+jacket
+pants
+toy
+doll
+toy car
+figurine
+statue
+pen
+pencil
+notebook
+guitar
+hammer
+screwdriver
+drill
+ruler
+toolbox
+bucket
+basket
+rock
+tree
