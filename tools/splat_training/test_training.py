@@ -16,7 +16,10 @@ from .trainer import Trainer
 
 
 class FrameSelectionTest(unittest.TestCase):
-    def test_depth_support_rejects_occluded_and_unknown_surface_samples(self):
+    """Exercise frame pruning on small surfaces with known visibility."""
+
+    def test_depth_support_rejects_occluded_and_unknown_surface_samples(self) -> None:
+        """Count only comparable depth neighborhoods in the agreement denominator."""
         pose = np.eye(4, dtype=np.float32)
         pose[0, 3] = 0.5
         view = View(1, 32, 32, pose, (20, 20, 16, 16), "", "")
@@ -30,10 +33,11 @@ class FrameSelectionTest(unittest.TestCase):
         np.testing.assert_array_equal(distances, [1])
         self.assertEqual(agreement, 0.5)
 
-    def test_redundancy_preserves_the_only_translated_view_and_unverified_views(self):
+    def test_redundancy_preserves_the_only_translated_view_and_unverified_views(self) -> None:
+        """Keep the only parallax baseline and views lacking depth evidence."""
         points = np.array([[0, 0, 1], [0, .2, 1]], dtype=np.float32)
         positions = np.array([[0, 0, 0], [0, 0, 0], [.12, 0, 0], [0, .2, 0], [0, 0, 0]], dtype=np.float32)
-        observed = ([0], [0], [0], [1], [])
+        observed: tuple[list[int], ...] = ([0], [0], [0], [1], [])
         observations = [
             Observation(
                 np.array(indices, dtype=np.intp),
@@ -50,7 +54,8 @@ class FrameSelectionTest(unittest.TestCase):
         self.assertEqual(result.covered_samples, 2)
         self.assertEqual(result.parallax_samples, 1)
 
-    def test_coverage_loss_is_limited_globally_and_in_small_patches(self):
+    def test_coverage_loss_is_limited_globally_and_in_small_patches(self) -> None:
+        """Protect singleton patches even when the global budget allows removals."""
         patches = np.zeros(203, dtype=np.intp)
         patches[-1] = 1
         observed = ([0], [1], [2], [202], np.arange(3, 202))
@@ -63,7 +68,8 @@ class FrameSelectionTest(unittest.TestCase):
         self.assertEqual(result.kept_indices, (2, 3, 4))
         self.assertEqual(result.retained_covered_samples, 201)
 
-    def test_coverage_samples_are_independent_of_the_gaussian_budget(self):
+    def test_coverage_samples_are_independent_of_the_gaussian_budget(self) -> None:
+        """Include all mesh vertices and triangle centers in the coverage test."""
         header = (
             b"ply\nformat binary_little_endian 1.0\ncomment voxel 0.08\n"
             b"element vertex 4\nproperty float x\nproperty float y\nproperty float z\n"
@@ -74,13 +80,17 @@ class FrameSelectionTest(unittest.TestCase):
         faces = pack("<B3iB3i", 3, 0, 1, 2, 3, 1, 3, 2)
         mesh = read_training_mesh(BytesIO(header + vertices + faces), 3, include_coverage=True)
         self.assertEqual(len(mesh.seed), 3)
+        assert mesh.coverage_points is not None
         self.assertEqual(len(mesh.coverage_points), 6)
         np.testing.assert_array_equal(mesh.coverage_points[3], [1, 1, 1])
         np.testing.assert_allclose(mesh.coverage_points[4:], [[1/3, 1/3, 1], [2/3, 2/3, 1]])
 
 
 class DensityTest(unittest.TestCase):
-    def test_prune_clone_split_and_reset_preserve_the_right_moments(self):
+    """Check population changes against known Gaussian and Adam rows."""
+
+    def test_prune_clone_split_and_reset_preserve_the_right_moments(self) -> None:
+        """Check child placement, scale shrinkage and selective Adam resets."""
         hyper = replace(Hyper(), minKeep=2, opacityResetEvery=1)
         gauss = np.zeros((5, 16), dtype=np.float32)
         gauss[:, 11] = 1
@@ -102,12 +112,18 @@ class DensityTest(unittest.TestCase):
 
 
 class SlangTest(unittest.TestCase):
+    """Compare GPU rendering and optimizer behavior against deterministic references."""
+
+    gpu: Gpu
+
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls) -> None:
+        """Compile the production kernels and reference SSIM kernels on one device."""
         with patch.dict(ENTRIES, {"ssim": (*ENTRIES["ssim"], "ssimForward", "ssimBackward")}):
             cls.gpu = Gpu("auto")
 
-    def test_separable_ssim_matches_the_reference_forward_and_gradient(self):
+    def test_separable_ssim_matches_the_reference_forward_and_gradient(self) -> None:
+        """Compare both SSIM passes on dimensions that leave partial workgroups."""
         gpu = self.gpu
         shape = (17, 19, 3)
         height, width, _ = shape
@@ -132,16 +148,15 @@ class SlangTest(unittest.TestCase):
         gpu.dispatch(command, "ssimBackwardColumns", counts, pc, rendered=rendered, target=target, rowSums=rows, imageGrad=fast_grad)
         gpu.submit(command)
         stat_shape = shape + (4,)
-        np.testing.assert_allclose(
-            read_buffer(fast_stats, np.float32, stat_shape),
-            read_buffer(stats, np.float32, stat_shape), atol=2e-5, rtol=5e-4,
-        )
-        np.testing.assert_allclose(
-            read_buffer(fast_grad, np.float32, shape), read_buffer(grad, np.float32, shape),
-            atol=2e-8, rtol=5e-4,
-        )
+        actual_stats = read_buffer(fast_stats, np.float32, stat_shape)
+        expected_stats = read_buffer(stats, np.float32, stat_shape)
+        np.testing.assert_allclose(actual_stats, expected_stats, atol=2e-5, rtol=5e-4)
+        actual_grad = read_buffer(fast_grad, np.float32, shape)
+        expected_grad = read_buffer(grad, np.float32, shape)
+        np.testing.assert_allclose(actual_grad, expected_grad, atol=2e-8, rtol=5e-4)
 
-    def test_gpu_radix_sort_is_stable_across_workgroups(self):
+    def test_gpu_radix_sort_is_stable_across_workgroups(self) -> None:
+        """Check repeated tile and depth keys against a stable CPU ordering."""
         raster = Rasterizer(self.gpu, 80, 48)
         count = 20_003  # Multi-level scan, partial trailing group, repeated tile/depth keys.
         rng = np.random.default_rng(123)
@@ -156,7 +171,8 @@ class SlangTest(unittest.TestCase):
         np.testing.assert_array_equal(read_buffer(sorted_ids, np.uint32, (count,)), expected)
         np.testing.assert_array_equal(read_buffer(sorted_keys, np.uint32, (count, 2)), keys[expected])
 
-    def test_validation_updates_only_its_grid_and_measures_after_adam(self):
+    def test_validation_updates_only_its_grid_and_measures_after_adam(self) -> None:
+        """Compare pre-update training and post-update validation metrics."""
         hyper = Hyper()
         seed = np.array([
             [-.02, 0, 1, 0, 0, 1, .4, .2, .1],
@@ -192,7 +208,8 @@ class SlangTest(unittest.TestCase):
         self.assertEqual(trainer.grid_view_steps, [1, 1])
         self.assertEqual(trainer.gauss_step, 1)
 
-    def test_coarse_updates_keep_optimizer_state_for_full_resolution_validation(self):
+    def test_coarse_updates_keep_optimizer_state_for_full_resolution_validation(self) -> None:
+        """Check that a resolution change preserves the learned scene and Adam moments."""
         hyper = replace(Hyper(), lrGrid=0)
         seed = np.array([[0, 0, 1, 0, 0, 1, .4, .2, .1]], dtype=np.float32)
         gauss, extent = seed_gaussians(seed, .08, hyper)

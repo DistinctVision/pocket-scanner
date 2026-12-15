@@ -2,12 +2,22 @@
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 
+from tools.splat_training.capture import Intrinsics
+
+from .arrays import Indices, Matches, Poses
 from .matching import unproject
-from .solver import action, transform
+from .solver import Equations, action, transform
 
 
-def sample(maps, i, x, y):
+def sample(
+    maps: NDArray[np.uint8 | np.float32],
+    i: Indices,
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Bilinearly sample one map per point. All four neighboring pixels must exist."""
     a = x.astype(int)
     b = y.astype(int)
     dx, dy = x - a, y - b
@@ -17,7 +27,16 @@ def sample(maps, i, x, y):
 
 
 class Dense:
-    def __init__(self, gray, depth, intrinsics, pairs):
+    """Projective depth and brightness constraints on verified frame pairs."""
+
+    def __init__(
+        self,
+        gray: NDArray[np.uint8],
+        depth: NDArray[np.float32],
+        intrinsics: Intrinsics,
+        pairs: Matches,
+    ) -> None:
+        """Cache half-resolution image stacks and scale the full-resolution intrinsics."""
         self.depth = depth
         self.gray = gray
         self.k = np.array(intrinsics) / 2
@@ -27,7 +46,8 @@ class Dense:
             for a, b in [(1, 0), (0, 1)]
         ]
 
-    def add(self, eq, poses, step):
+    def add(self, eq: Equations, poses: Poses, step: int) -> None:
+        """Accumulate sampled constraints, reversing projection direction on odd steps."""
         i, j = self.edges.T
         if step % 2:
             i, j = j, i

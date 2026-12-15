@@ -7,14 +7,16 @@ import math
 import random
 import sys
 import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, fields, replace
 from itertools import islice
 from pathlib import Path
+from typing import Literal
 from zipfile import BadZipFile, ZipFile
 
 from PIL import Image
 
-from .capture import Capture
+from .capture import Capture, View
 from .frame_selection import (
     NEAR_POSITION_M,
     NEAR_ROTATION_DEGREES,
@@ -26,9 +28,14 @@ from .trainer import Metrics, Trainer
 
 logger = logging.getLogger(__name__)
 
+IndexedView = tuple[int, View]
+Split = Literal["train", "val"]
 
-def at_least(minimum):
-    def parse(value):
+
+def at_least(minimum: int) -> Callable[[str], int]:
+    """Build an argparse converter with an inclusive integer lower bound."""
+    def parse(value: str) -> int:
+        """Reject values below the configured minimum."""
         integer = int(value)
         if integer < minimum:
             raise argparse.ArgumentTypeError(f"expected an integer >= {minimum}")
@@ -36,7 +43,8 @@ def at_least(minimum):
     return parse
 
 
-def options():
+def options() -> argparse.Namespace:
+    """Parse dataset, optimizer, frame selection and reporting options."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scan", type=Path, help="Pocket Scanner .pscan archive")
     parser.add_argument("--output", type=Path, required=True, help="new directory for training outputs")
@@ -75,7 +83,8 @@ def options():
     return parser.parse_args()
 
 
-def read_hyper(path):
+def read_hyper(path: Path | None) -> Hyper:
+    """Apply validated numeric JSON overrides to the Android hyperparameter defaults."""
     hyper = Hyper()
     if path is None:
         return hyper
@@ -101,7 +110,10 @@ def read_hyper(path):
 
 
 class Logs:
-    def __init__(self, output, tensorboard):
+    """Write epoch metrics as JSON lines and optional per-view TensorBoard events."""
+
+    def __init__(self, output: Path, tensorboard: bool) -> None:
+        """Load the optional TensorBoard writer only when requested."""
         self.output = output
         self.board = None
         if tensorboard:
@@ -114,7 +126,8 @@ class Logs:
             self.event_type, self.summary_type = Event, Summary
             self.board = EventFileWriter(str(output / "tensorboard"))
 
-    def scalars(self, prefix, step, values):
+    def scalars(self, prefix: str, step: int, values: Mapping[str, float | None]) -> None:
+        """Write available measurements under a shared TensorBoard tag prefix."""
         if self.board is not None:
             summary = self.summary_type()
             for name, value in values.items():
@@ -122,25 +135,43 @@ class Logs:
                     summary.value.add(tag=f"{prefix}/{name}", simple_value=value)
             self.board.add_event(self.event_type(wall_time=time.time(), step=step, summary=summary))
 
-    def epoch(self, epoch, split, metrics, count):
+    def epoch(
+        self, epoch: int, split: Split, metrics: dict[str, float | None], count: int,
+    ) -> None:
+        """Append and log one epoch summary with the active Gaussian count."""
         row = {"epoch": epoch, "split": split, **metrics, "gaussians": count}
         with (self.output / "metrics.jsonl").open("a") as stream:
             stream.write(json.dumps(row, allow_nan=False) + "\n")
         self.scalars(f"epoch/{split}", epoch, metrics | {"gaussians": count})
         if self.board is not None:
             self.board.flush()
-        raw = f"  raw PSNR {metrics['raw_psnr']:.3f}" if split == "val" else ""
+        raw_psnr = metrics.get("raw_psnr")
+        raw = f"  raw PSNR {raw_psnr:.3f}" if raw_psnr is not None else ""
         logger.info(
             "Epoch %d %s  L1 %.5f  SSIM %.5f  PSNR %.3f%s  depth %.5f  Gaussians %d",
             epoch, split, metrics["l1"], metrics["ssim"], metrics["psnr"], raw, metrics["depth"], count,
         )
 
-    def close(self):
+    def close(self) -> None:
+        """Flush and close the optional event writer."""
         if self.board is not None:
             self.board.close()
 
 
-def run_pass(capture, views, trainer, logs, split, epoch, epochs):
+def run_pass(
+    capture: Capture,
+    views: Sequence[IndexedView],
+    trainer: Trainer,
+    logs: Logs,
+    split: Split,
+    epoch: int,
+    epochs: int,
+) -> None:
+    """Process one nonempty pass and aggregate per-view and per-pixel metrics.
+
+    Validation also saves corrected images and pools depth errors across all
+    matched pixels, leaving metrics undefined when no pixels qualify.
+    """
     train = split == "train"
     size = (trainer.raster.width, trainer.raster.height)
     sums = dict.fromkeys(Metrics.__dataclass_fields__, 0.0)
@@ -182,7 +213,7 @@ def run_pass(capture, views, trainer, logs, split, epoch, epochs):
             Image.fromarray(trainer.corrected_rgb()).save(val / f"{view.id}.png")
         if number == 1 or number % 25 == 0 or number == len(views):
             logger.info("Epoch %d/%d %s %d/%d (frame %d)", epoch, epochs, split, number, len(views), view.id)
-    averaged = {key: value / len(views) for key, value in sums.items()}
+    averaged: dict[str, float | None] = {key: value / len(views) for key, value in sums.items()}
     if not train:
         averaged.update({
             "depth_coverage": depth_matches / depth_targets if depth_targets else None,
@@ -198,7 +229,10 @@ def run_pass(capture, views, trainer, logs, split, epoch, epochs):
     }, trainer.count)
 
 
-def training_views(views, shuffle_seed):
+def training_views(
+    views: Sequence[IndexedView], shuffle_seed: int | None,
+) -> Iterator[IndexedView]:
+    """Cycle through grid-indexed views, optionally reshuffling each traversal reproducibly."""
     traversal = list(views)
     rng = random.Random(shuffle_seed) if shuffle_seed is not None else None
     while traversal:
@@ -207,11 +241,13 @@ def training_views(views, shuffle_seed):
         yield from traversal
 
 
-def write_json(path, values):
+def write_json(path: Path, values: Mapping[str, object]) -> None:
+    """Write indented run metadata and reject nonfinite numbers."""
     path.write_text(json.dumps(values, indent=2, allow_nan=False) + "\n")
 
 
-def run(args):
+def run(args: argparse.Namespace) -> None:
+    """Prepare the split and mesh seed, train the scene and export the final PLY."""
     hyper = read_hyper(args.hyper)
     if args.coarse_epochs >= args.epochs:
         raise ValueError("--coarse-epochs must leave at least one full-resolution epoch")
@@ -226,7 +262,7 @@ def run(args):
         val = [(i, view) for i, view in views if args.validation and len(views) > 1 and i % step == 0]
         val_indices = {i for i, _ in val}
         train = [(i, view) for i, view in views if i not in val_indices]
-        selection_info = {"enabled": args.filter_redundant_frames, "sourceTrainCount": len(train)}
+        selection_info: dict[str, object] = {"enabled": args.filter_redundant_frames, "sourceTrainCount": len(train)}
         mesh = capture.training_mesh(
             args.budget, args.mesh, include_coverage=args.filter_redundant_frames and bool(train),
         )
@@ -271,7 +307,7 @@ def run(args):
         )
         gpu = Gpu(args.backend)
         full_size = (capture.width, capture.height)
-        coarse_size = tuple(max(16, side // 2) for side in full_size)
+        coarse_size = (max(16, capture.width // 2), max(16, capture.height // 2))
         trainer = Trainer(
             gpu, gauss, extent, *(coarse_size if args.coarse_epochs else full_size), len(grid_indices),
             hyper, args.budget, mean_steps, grid_steps,
@@ -309,7 +345,8 @@ def run(args):
             logs.close()
 
 
-def main():
+def main() -> int:
+    """Run training and report CLI failures with a nonzero exit code."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     args = options()
     if args.output.exists():

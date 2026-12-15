@@ -4,20 +4,35 @@ import argparse
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TypedDict, TypeVar
 from zipfile import BadZipFile, ZipFile
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 
-from tools.splat_training.capture import Capture
+from tools.splat_training.capture import Capture, Intrinsics
 
+from .arrays import Matches, Poses
 from .dense import Dense
 from .fusion import integrate, save
 from .matching import candidates, extract, match_pair
 from .solver import residuals, solve, transform
 
 
-def validate(capture):
+class AlignmentMetrics(TypedDict):
+    """Match counts and 3D and reprojection errors for a subset of frame pairs."""
+
+    pairs: int
+    matches: int
+    median_cm: float
+    p95_cm: float
+    median_px: float
+    p95_px: float
+
+
+def validate(capture: Capture) -> Poses:
+    """Check calibration and return one rigid camera-to-world transform per frame."""
     views = capture.views
     frames = json.loads(capture.archive.read("manifest.json"))["frames"]
     if len(views) != len(frames):
@@ -40,8 +55,11 @@ def validate(capture):
     return poses
 
 
-def split(pairs):
-    # Hold out entire edges (including dense residuals), never individual matches.
+_Rows = TypeVar("_Rows", Matches, NDArray[np.intp])
+
+
+def split(pairs: _Rows) -> tuple[_Rows, _Rows]:
+    """Hold out whole frame pairs, keeping small graphs entirely in the fit set."""
     i, j = pairs[:, :2].T.astype(int)
     held = (17 * i + 31 * j) % 10 == 0
     if held.all() or len(np.unique(pairs[:, :2], axis=0)) < 10:
@@ -49,7 +67,10 @@ def split(pairs):
     return pairs[~held], pairs[held]
 
 
-def measure(poses, points, intrinsics):
+def measure(
+    poses: Poses, points: Matches, intrinsics: Intrinsics
+) -> AlignmentMetrics | None:
+    """Measure 3D and reprojection errors or return None for an empty subset."""
     if not len(points):
         return None
     i, j = points[:, :2].T.astype(int)
@@ -71,7 +92,18 @@ def measure(poses, points, intrinsics):
     }
 
 
-def refine(capture, output, voxel, ablation, sparse_only):
+def refine(
+    capture: Capture,
+    output: Path,
+    voxel: float,
+    ablation: bool,
+    sparse_only: bool,
+) -> None:
+    """Fit poses and write metrics and a new scan into an existing output directory.
+
+    Voxel spacing is in metres. Ablation also saves intermediate poses and
+    scores the local and loop-closure stages separately.
+    """
     poses = validate(capture)
     intrinsics = capture.views[0].intrinsics
     depths = [capture.depth(v) for v in capture.views]
@@ -80,7 +112,9 @@ def refine(capture, output, voxel, ablation, sparse_only):
     edges = candidates(poses)
     print(f"Verifying {len(edges)} candidate pairs", flush=True)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        matches = pool.map(lambda edge: match_pair(*edge, features, poses), edges)
+        matches = pool.map(
+            lambda edge: match_pair(edge[0], edge[1], features, poses), edges
+        )
         accepted = [m for m in matches if m is not None]
     if not accepted:
         raise ValueError("No verified RGB-D matches")
@@ -89,6 +123,7 @@ def refine(capture, output, voxel, ablation, sparse_only):
     features.clear()
     accepted.clear()
     train_edges = np.unique(train[:, :2], axis=0)
+    stages: dict[str, dict[str, AlignmentMetrics | None]] = {}
     report = {
         "frames": len(poses),
         "candidates": len(edges),
@@ -99,20 +134,21 @@ def refine(capture, output, voxel, ablation, sparse_only):
         "matched_frames": len(np.unique(train_edges)),
         "voxel_m": voxel,
         "dense": not sparse_only,
-        "stages": {},
+        "stages": stages,
     }
 
-    def record(name, result):
+    def record(name: str, result: Poses) -> None:
+        """Score one stage against the same fitting and held-out correspondences."""
         if ablation:
             np.save(output / f"{name}.npy", result, allow_pickle=False)
-        report["stages"][name] = {
+        stages[name] = {
             "fit": measure(result, train, intrinsics),
             "held_out": measure(result, test, intrinsics),
             "held_out_long_range": measure(
                 result, test[test[:, 1] - test[:, 0] >= 20], intrinsics
             ),
         }
-        print(name, report["stages"][name]["held_out_long_range"], flush=True)
+        print(name, stages[name]["held_out_long_range"], flush=True)
 
     record("original", poses)
     focal = intrinsics[0]
@@ -133,19 +169,26 @@ def refine(capture, output, voxel, ablation, sparse_only):
                     np.asarray(capture.color(v).convert("L")), (7, 7), 1.6
                 )[::2, ::2]
                 for v in capture.views
-            ]
+            ],
+            dtype=np.uint8,
         )
-        depth = np.stack([cv2.medianBlur(d, 5)[::2, ::2] for d in depths])
+        depth = np.stack(
+            [cv2.medianBlur(d, 5)[::2, ::2] for d in depths], dtype=np.float32
+        )
         dense = Dense(gray, depth, intrinsics, train)
         result = solve(poses, train, focal, 19, dense)
     if not np.isfinite(result).all():
         raise ValueError("Refinement diverged")
     record("refined", result)
-    baseline = report["stages"]["original"]["held_out"]
-    final = report["stages"]["refined"]["held_out"]
-    if baseline and (
-        final["median_cm"] > baseline["median_cm"]
-        or final["median_px"] > baseline["median_px"]
+    baseline = stages["original"]["held_out"]
+    final = stages["refined"]["held_out"]
+    if (
+        baseline
+        and final
+        and (
+            final["median_cm"] > baseline["median_cm"]
+            or final["median_px"] > baseline["median_px"]
+        )
     ):
         print(
             "Warning: held-out alignment regressed. Inspect summary.json before using this scan."
@@ -161,7 +204,8 @@ def refine(capture, output, voxel, ablation, sparse_only):
     print(output / "refined.pscan")
 
 
-def main():
+def main() -> None:
+    """Parse refinement options and create a fresh output directory."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scan", type=Path)
     parser.add_argument(

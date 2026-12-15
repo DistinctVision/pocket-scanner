@@ -2,11 +2,19 @@
 
 import re
 import sys
+from collections.abc import Mapping
 from math import prod
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 import slangpy as spy
+from numpy.typing import NDArray
+
+from .capture import View
+
+Scalar = TypeVar("Scalar", bound=np.generic)
+PushConstants = Mapping[str, int | float | spy.float4]
 
 SHADERS = Path(__file__).resolve().parents[2] / "android/app/src/main/cpp/vk/shaders"
 TILE = 16
@@ -38,17 +46,24 @@ ENTRIES = {
 }
 
 
-def ceil_div(n, block):
+def ceil_div(n: int, block: int) -> int:
+    """Count workgroups including a partial final block."""
     return (n + block - 1) // block
 
 
-def read_buffer(buffer, dtype, shape):
+def read_buffer(
+    buffer: spy.Buffer, dtype: type[Scalar], shape: tuple[int, ...],
+) -> NDArray[Scalar]:
+    """Read the active prefix of a GPU buffer as an array of the requested dtype and shape."""
     size = prod(shape)
     return buffer.to_numpy().view(dtype).reshape(-1)[:size].reshape(shape)
 
 
 class Gpu:
-    def __init__(self, backend, shader_dir=SHADERS):
+    """Compile Android Slang kernels and record dispatches for Metal or Vulkan."""
+
+    def __init__(self, backend: str, shader_dir: Path = SHADERS) -> None:
+        """Select the device and adapt Vulkan bindings for SlangPy reflection."""
         if backend == "auto":
             backend = "metal" if sys.platform == "darwin" else "vulkan"
         self.backend = backend
@@ -60,7 +75,7 @@ class Gpu:
                 "include_paths": [str(shader_dir)],
             },
         )
-        self.kernels = {}
+        self.kernels: dict[str, spy.ComputeKernel] = {}
         for file, entries in ENTRIES.items():
             path = shader_dir / f"{file}.slang"
             source = path.read_text()
@@ -77,16 +92,29 @@ class Gpu:
                 program = self.device.link_program([module], [module.entry_point(entry)])
                 self.kernels[entry] = self.device.create_compute_kernel(program)
 
-    def buffer(self, size, label, data=None):
+    def buffer(
+        self, size: int, label: str, data: NDArray[np.generic] | None = None,
+    ) -> spy.Buffer:
+        """Allocate size bytes of shader-accessible storage with optional initial data."""
         return self.device.create_buffer(size=size, label=label, data=data, usage=BUFFER_USAGE)
 
-    def encoder(self):
+    def encoder(self) -> spy.CommandEncoder:
+        """Start recording a batch of GPU commands."""
         return self.device.create_command_encoder()
 
-    def submit(self, command):
+    def submit(self, command: spy.CommandEncoder) -> None:
+        """Finish the encoder and enqueue its commands on the device."""
         self.device.submit_command_buffer(command.finish())
 
-    def dispatch(self, command, entry, threads, pc, **buffers):
+    def dispatch(
+        self,
+        command: spy.CommandEncoder,
+        entry: str,
+        threads: int | tuple[int, int, int],
+        pc: PushConstants,
+        **buffers: spy.Buffer,
+    ) -> None:
+        """Record a kernel launch using thread counts and named shader bindings."""
         if isinstance(threads, int):
             threads = (threads, 1, 1)
         self.kernels[entry].dispatch(
@@ -95,7 +123,10 @@ class Gpu:
 
 
 class Rasterizer:
-    def __init__(self, gpu, width, height):
+    """Own resolution-dependent buffers and the latest tile-sorted render for backpropagation."""
+
+    def __init__(self, gpu: Gpu, width: int, height: int) -> None:
+        """Allocate per-pixel and per-tile storage at the requested resolution."""
         self.gpu = gpu
         self.width = width
         self.height = height
@@ -112,16 +143,18 @@ class Rasterizer:
         self.tail = gpu.buffer(8, "Last tile offset and count")
         self.totals = gpu.buffer(16 * 4, "Radix digit totals")
         self.zero_bases = gpu.buffer(16 * 4, "Zero offsets for a full histogram scan", np.zeros(16, dtype=np.int32))
-        self.scan_sums = {}
+        self.scan_sums: dict[int, tuple[spy.Buffer, spy.Buffer]] = {}
         self.pair_capacity = 0
         self.pair_count = 0
 
-    def allocate_population(self, count):
+    def allocate_population(self, count: int) -> None:
+        """Reserve projection and tile-count buffers for count Gaussians."""
         self.splats = self.gpu.buffer(count * 48, "Projected splats")
         self.counts = self.gpu.buffer(count * 4, "Tiles per splat")
         self.offsets = self.gpu.buffer(count * 4, "Exclusive tile offsets")
 
-    def camera(self, view, count):
+    def camera(self, view: View, count: int) -> dict[str, int | spy.float4]:
+        """Pack pose rows and intrinsics scaled to the current render resolution."""
         fx, fy, cx, cy = view.intrinsics
         scale_x, scale_y = self.width / view.width, self.height / view.height
         return self.frame | {
@@ -132,7 +165,9 @@ class Rasterizer:
             "intr": spy.float4(fx * scale_x, fy * scale_y, cx * scale_x, cy * scale_y),
         }
 
-    def scan(self, command, src, dst, count, level=0):
+    def scan(
+        self, command: spy.CommandEncoder, src: spy.Buffer, dst: spy.Buffer, count: int, level: int = 0,
+    ) -> None:
         """Hierarchical exclusive scan with the app's block and add kernels."""
         groups = ceil_div(count, SCAN)
         scratch = self.scan_sums.get(level)
@@ -155,7 +190,8 @@ class Rasterizer:
                 data=dst, prefix=prefixes,
             )
 
-    def allocate_pairs(self, count):
+    def allocate_pairs(self, count: int) -> None:
+        """Grow radix-sort storage to fit the visible tile and splat pairs."""
         if count <= self.pair_capacity:
             return
         blocks = ceil_div(count, SCAN)
@@ -167,7 +203,8 @@ class Rasterizer:
         self.hist_ex = self.gpu.buffer(blocks * 16 * 4, "Scanned radix histogram")
         self.pair_capacity = count
 
-    def sort_pairs(self, count):
+    def sort_pairs(self, count: int) -> tuple[spy.Buffer, spy.Buffer]:
+        """Return the active key and ID buffers after stable sorting by tile and depth."""
         gpu = self.gpu
         keys, keys_out = self.key_a, self.key_b
         ids, ids_out = self.id_a, self.id_b
@@ -190,7 +227,10 @@ class Rasterizer:
         gpu.submit(command)
         return keys, ids
 
-    def render(self, gauss, count, camera, with_depth):
+    def render(
+        self, gauss: spy.Buffer, count: int, camera: PushConstants, with_depth: bool,
+    ) -> None:
+        """Project and blend the active Gaussians into RGB and optional expected depth."""
         gpu = self.gpu
         command = gpu.encoder()
         gpu.dispatch(command, "project", count, camera, gaussians=gauss, splats=self.splats)
@@ -231,7 +271,16 @@ class Rasterizer:
         )
         gpu.submit(command)
 
-    def backward(self, command, accum, image_grad, depth_grad, depth_weight, with_depth):
+    def backward(
+        self,
+        command: spy.CommandEncoder,
+        accum: spy.Buffer,
+        image_grad: spy.Buffer,
+        depth_grad: spy.Buffer,
+        depth_weight: float,
+        with_depth: bool,
+    ) -> None:
+        """Record gradient accumulation using the tile order from the last render."""
         if self.pair_count == 0:
             return
         buffers = {

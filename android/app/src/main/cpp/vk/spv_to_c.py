@@ -1,3 +1,5 @@
+"""Embed a little-endian SPIR-V module as a named uint32_t array in a C header."""
+
 import struct
 import sys
 

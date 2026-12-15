@@ -1,23 +1,34 @@
 """Global RGB-D alignment. Poses map camera coordinates into world coordinates."""
 
+from typing import Any, Protocol
+
 import numpy as np
+from numpy.typing import NDArray
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 from scipy.spatial.transform import Rotation
 
+from .arrays import Indices, Matches, Poses
 
-def transform(poses, indices, points):
+
+def transform(
+    poses: NDArray[np.floating[Any]],
+    indices: Indices,
+    points: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Apply one indexed rigid transform to each row of an N×3 point array."""
     return (
         np.einsum("nij,nj->ni", poses[indices, :3, :3], points) + poses[indices, :3, 3]
     )
 
 
-def residuals(poses, pairs):
+def residuals(poses: Poses, pairs: Matches) -> NDArray[np.float64]:
+    """Return world-space XYZ differences in metres for each matched point pair."""
     i, j = pairs[:, :2].T.astype(int)
     return transform(poses, i, pairs[:, 2:5]) - transform(poses, j, pairs[:, 5:])
 
 
-def action(x):
+def action(x: NDArray[np.float64]) -> NDArray[np.float64]:
     """Jacobian of a point with respect to a left SE(3) increment."""
     a, b, c = x.T
     out = np.zeros((len(x), 3, 6))
@@ -29,12 +40,22 @@ def action(x):
 
 
 class Equations:
-    def __init__(self, n):
+    """Sparse normal equations with six unknowns per camera for one solver step."""
+
+    def __init__(self, n: int) -> None:
+        """Allocate an empty system for n poses."""
         self.n = n
         self.h = sparse.csr_matrix((6 * n, 6 * n))
         self.g = np.zeros((n, 6))
 
-    def add(self, i, j, jac, weight, error):
+    def add(
+        self,
+        i: Indices,
+        j: Indices,
+        jac: NDArray[np.float64],
+        weight: NDArray[np.float64],
+        error: NDArray[np.float64],
+    ) -> None:
         """Accumulate blocks for residuals with opposite Jacobians on the two cameras."""
         indices = i * self.n + j
         unique, groups = np.unique(indices, return_inverse=True)
@@ -57,8 +78,9 @@ class Equations:
             (values.ravel(), (rows.ravel(), cols.ravel())), shape=self.h.shape
         ).tocsr()
 
-    def update(self, poses):
-        # Fix the first camera. Tikhonov damping also handles unconstrained directions.
+    def update(self, poses: Poses) -> None:
+        """Solve the damped system and update all but the first pose in place."""
+        # Tikhonov damping also handles unconstrained directions.
         h = self.h[6:, 6:]
         dx = spsolve(
             h + sparse.diags(0.00001 * h.diagonal() + 1.0), -self.g[1:].ravel()
@@ -68,7 +90,12 @@ class Equations:
         poses[1:, :3, 3] += dx[:, :3]
 
 
-def covariance(poses, idx, xyz, focal):
+def covariance(
+    poses: Poses,
+    idx: Indices,
+    xyz: NDArray[np.float64],
+    focal: float,
+) -> NDArray[np.float64]:
     """Propagate pixel and axial depth noise through inverse projection."""
     z = xyz[:, 2]
     jac = poses[idx, :3, :3].copy()
@@ -79,7 +106,26 @@ def covariance(poses, idx, xyz, focal):
     return jac @ jac.swapaxes(1, 2)
 
 
-def solve(poses, pairs, focal, iterations=12, dense=None):
+class DenseConstraints(Protocol):
+    """Optional source of additional residuals for the global solver."""
+
+    def add(self, eq: Equations, poses: Poses, step: int) -> None:
+        """Accumulate residuals in place for a zero-based dense iteration."""
+        ...
+
+
+def solve(
+    poses: Poses,
+    pairs: Matches,
+    focal: float,
+    iterations: int = 12,
+    dense: DenseConstraints | None = None,
+) -> Poses:
+    """Refine a copy of the poses with the first camera fixed.
+
+    The focal length is in pixels. After eight sparse iterations, optional
+    dense constraints contribute depth and brightness residuals.
+    """
     result = poses.copy()
     i, j = pairs[:, :2].T.astype(int)
     x, y = pairs[:, 2:5], pairs[:, 5:]

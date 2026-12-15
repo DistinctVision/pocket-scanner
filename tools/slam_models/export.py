@@ -1,21 +1,30 @@
 """Export the XFeat and LighterGlue models used by Android tracking."""
 
+from __future__ import annotations
+
 import argparse
-from pathlib import Path
 import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Protocol
 
 import onnx
 import torch
 import torch.nn.functional as F
-from torch import nn
-
+from torch import Tensor, nn
 
 WIDTH, HEIGHT = 384, 288
 TOP_K = 256
 
 
 class SparseXFeat(nn.Module):
-    def __init__(self, backbone):
+    """Fixed-resolution XFeat wrapper for the Android ONNX feature extractor."""
+
+    bounds: Tensor
+    pixels: Tensor
+
+    def __init__(self, backbone: nn.Module) -> None:
+        """Precompute sampling coordinates for a 384×288 grayscale input."""
         super().__init__()
         self.backbone = backbone
         self.register_buffer("bounds", torch.tensor([WIDTH - 1, HEIGHT - 1]))
@@ -24,7 +33,12 @@ class SparseXFeat(nn.Module):
         y, x = torch.meshgrid(torch.arange(HEIGHT), torch.arange(WIDTH), indexing="ij")
         self.register_buffer("pixels", 2 * torch.stack((x, y), dim=-1)[None] / self.bounds - 1)
 
-    def forward(self, image):
+    def forward(self, image: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Return pixel positions, unit descriptors and scores for the top candidates.
+
+        The input is one normalized 1×1×288×384 image. Ignore output rows with
+        nonpositive scores.
+        """
         descriptors, logits, reliability = self.backbone(image)
         heat = logits.softmax(dim=1)[:, :64]
         heat = heat.reshape(1, 8, 8, HEIGHT // 8, WIDTH // 8)
@@ -40,13 +54,38 @@ class SparseXFeat(nn.Module):
         return points, F.normalize(descriptors.squeeze(-1).transpose(1, 2), dim=-1), scores
 
 
+class Assignment(Protocol):
+    """Projection and confidence heads used by the final LighterGlue layer."""
+
+    dim: int
+    final_proj: nn.Module
+    matchability: nn.Module
+
+
+class Matcher(Protocol):
+    """Layers required from the upstream matcher for the exported forward pass."""
+
+    posenc: nn.Module
+    input_proj: nn.Module
+    transformers: Sequence[nn.Module]
+    log_assignment: Sequence[Assignment]
+
+
 class MatchXFeat(nn.Module):
-    def __init__(self, matcher):
+    """LighterGlue wrapper with variable keypoint counts for each image."""
+
+    center: Tensor
+
+    def __init__(self, matcher: Matcher) -> None:
+        """Register the matcher and the image center used by its position encoding."""
         super().__init__()
         self.matcher = matcher
         self.register_buffer("center", torch.tensor([WIDTH / 2, HEIGHT / 2]))
 
-    def forward(self, points0, points1, descriptors0, descriptors1):
+    def forward(
+        self, points0: Tensor, points1: Tensor, descriptors0: Tensor, descriptors1: Tensor,
+    ) -> Tensor:
+        """Map each point in image zero to its mutual match in image one or -1."""
         encoding0 = self.matcher.posenc((points0 - self.center) / (WIDTH / 2))
         encoding1 = self.matcher.posenc((points1 - self.center) / (WIDTH / 2))
         desc0 = self.matcher.input_proj(descriptors0)
@@ -71,7 +110,15 @@ class MatchXFeat(nn.Module):
         return torch.where(mutual & (values.exp() > 0.1), best0, -1)
 
 
-def export(model, inputs, path, input_names, output_names, dynamic_shapes=None):
+def export(
+    model: nn.Module,
+    inputs: tuple[Tensor, ...],
+    path: Path,
+    input_names: list[str],
+    output_names: list[str],
+    dynamic_shapes: tuple[dict[int, torch.export.Dim], ...] | None = None,
+) -> None:
+    """Export one self-contained ONNX graph and check it before returning."""
     dynamic = dynamic_shapes is not None
     torch.onnx.export(
         model.eval(), inputs, path, input_names=input_names, output_names=output_names,
@@ -81,7 +128,8 @@ def export(model, inputs, path, input_names, output_names, dynamic_shapes=None):
     onnx.checker.check_model(path)
 
 
-def main():
+def main() -> None:
+    """Load upstream weights and export both Android tracking models."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path, help="Checkout of verlab/accelerated_features")
     parser.add_argument("output", type=Path)

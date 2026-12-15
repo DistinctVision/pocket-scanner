@@ -19,10 +19,12 @@ OUT = Path("/tmp/pocket-mesh-dump")
 
 
 def adb(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run adb and retain both output streams for device and transfer diagnostics."""
     return subprocess.run([ADB, *args], check=False, text=True, capture_output=True)
 
 
 def main() -> int:
+    """Pull the first connected device’s mesh dump and report valid depth by frame."""
     devices = adb("devices")
     serials = [line.split()[0] for line in devices.stdout.splitlines() if line.endswith("\tdevice")]
     if not serials:
@@ -72,6 +74,7 @@ def main() -> int:
 
 
 def write_pgm(path: Path, width: int, height: int, depth_path: Path) -> None:
+    """Render little-endian float depths as a PGM with missing pixels in black."""
     if not depth_path.exists() or width <= 0 or height <= 0:
         return
     raw = depth_path.read_bytes()

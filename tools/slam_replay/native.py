@@ -1,22 +1,34 @@
 """Use the shared Stella tracker and run the Android ONNX models on the CPU."""
 
+from __future__ import annotations
+
 import ctypes as ct
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import onnxruntime as ort
+from numpy.typing import NDArray
 
+FeatureBatch = tuple[NDArray[np.float32], NDArray[np.float32]]
 
-_BYTE_PTR = ct.POINTER(ct.c_uint8)
+# ctypes creates concrete pointer classes at runtime. Only the stubs support generics.
+if TYPE_CHECKING:
+    _BYTE_PTR = ct._Pointer[ct.c_uint8]
+    _FLOAT_PTR = ct._Pointer[ct.c_float]
+else:
+    _BYTE_PTR = ct.POINTER(ct.c_uint8)
+    _FLOAT_PTR = ct.POINTER(ct.c_float)
 _DEPTH_PTR = ct.POINTER(ct.c_uint16)
-_FLOAT_PTR = ct.POINTER(ct.c_float)
 _MATCHER = ct.CFUNCTYPE(
     ct.c_int, _BYTE_PTR, _BYTE_PTR, ct.c_int, ct.c_int, ct.c_double, _FLOAT_PTR, ct.c_int,
 )
 
 
 class Frame(ct.Structure):
+    """C replay result. The first pose float flags validity of the following 4×4 matrix."""
+
     _fields_ = [
         ("state", ct.c_char_p),
         ("pose", ct.c_float * 17),
@@ -29,7 +41,10 @@ class Frame(ct.Structure):
 
 
 class NeuralMatcher:
-    def __init__(self, models: Path):
+    """CPU XFeat and LighterGlue sessions with one cached reference frame."""
+
+    def __init__(self, models: Path) -> None:
+        """Load both Android ONNX models from the supplied directory."""
         options = ort.SessionOptions()
         options.intra_op_num_threads = 2
         options.inter_op_num_threads = 1
@@ -37,11 +52,12 @@ class NeuralMatcher:
         providers = ["CPUExecutionProvider"]
         self.extractor = ort.InferenceSession(str(models / "xfeat.onnx"), options, providers=providers)
         self.matcher = ort.InferenceSession(str(models / "lighterglue.onnx"), options, providers=providers)
-        self.reference_time = None
-        self.reference = None
-        self.error = None
+        self.reference_time: float | None = None
+        self.reference: FeatureBatch | None = None
+        self.error: BaseException | None = None
 
-    def features(self, image):
+    def features(self, image: NDArray[np.uint8]) -> FeatureBatch:
+        """Extract positive-score keypoints (1×N×2) and descriptors (1×N×64) from grayscale."""
         tensor = image[None, None].astype(np.float32) / np.float32(255)
         points, descriptors, scores = self.extractor.run(
             ["keypoints", "descriptors", "scores"], {"image": tensor},
@@ -49,9 +65,23 @@ class NeuralMatcher:
         valid = scores[0] > 0
         return points[:, valid], descriptors[:, valid]
 
-    def match(self, reference, current, width, height, timestamp, output, capacity):
+    def match(
+        self,
+        reference: _BYTE_PTR,
+        current: _BYTE_PTR,
+        width: int,
+        height: int,
+        timestamp: float,
+        output: _FLOAT_PTR,
+        capacity: int,
+    ) -> int:
+        """Write up to capacity rows of (reference x, y, current x, y) in pixels.
+
+        Return the match count or -1 on failure. Tracker.feed re-raises the
+        saved exception after control returns from the native callback.
+        """
         try:
-            if self.reference_time != timestamp:
+            if self.reference is None or self.reference_time != timestamp:
                 self.reference = self.features(np.ctypeslib.as_array(reference, (height, width)))
                 self.reference_time = timestamp
             points0, descriptors0 = self.reference
@@ -80,7 +110,12 @@ class NeuralMatcher:
 
 
 class Tracker:
-    def __init__(self, library: Path, vocab: Path, config: Path, matcher: NeuralMatcher | None):
+    """Own a native Stella session and keep its optional callback alive until close."""
+
+    def __init__(
+        self, library: Path, vocab: Path, config: Path, matcher: NeuralMatcher | None,
+    ) -> None:
+        """Bind the replay ABI and start tracking with the supplied vocabulary and YAML."""
         self.library = ct.CDLL(os.fspath(library))
         self.library.pocket_replay_start.argtypes = [ct.c_char_p, ct.c_char_p, ct.c_char_p, ct.c_size_t]
         self.library.pocket_replay_start.restype = ct.c_void_p
@@ -100,14 +135,17 @@ class Tracker:
         if not self.handle:
             raise RuntimeError(self.error.value.decode(errors="replace") or "Stella failed to start")
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
+        """Return the active native session."""
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, *_: object) -> None:
+        """Stop Stella and invalidate the handle."""
         self.library.pocket_replay_stop(self.handle)
         self.handle = None
 
-    def feed(self, gray: np.ndarray, depth: np.ndarray, timestamp: float) -> Frame:
+    def feed(self, gray: NDArray[np.uint8], depth: NDArray[np.uint16], timestamp: float) -> Frame:
+        """Track an aligned grayscale/Z16 pair at the supplied timestamp in seconds."""
         if not self.handle:
             raise RuntimeError("The tracker has been closed")
         if gray.ndim != 2 or not gray.size or depth.shape != gray.shape:

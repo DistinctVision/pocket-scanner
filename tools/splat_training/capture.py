@@ -3,32 +3,43 @@
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 from zipfile import ZipFile
 
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
+
+Intrinsics = tuple[float, float, float, float]
 
 
 @dataclass(frozen=True)
 class View:
+    """One keyframe with a 4×4 camera-to-world pose and (fx, fy, cx, cy) in pixels."""
+
     id: int
     width: int
     height: int
-    pose: np.ndarray
-    intrinsics: tuple[float, float, float, float]
+    pose: NDArray[np.float32]
+    intrinsics: Intrinsics
     color: str
     depth: str
 
 
 @dataclass(frozen=True)
 class TrainingMesh:
-    seed: np.ndarray
+    """Mesh seed rows (XYZ in metres, normal, RGB in [0, 1]) and optional world samples."""
+
+    seed: NDArray[np.float32]
     voxel: float
-    coverage_points: np.ndarray | None
+    coverage_points: NDArray[np.float32] | None
 
 
 class Capture:
-    def __init__(self, archive: ZipFile):
+    """Read aligned keyframes lazily from a caller-owned, open .pscan archive."""
+
+    def __init__(self, archive: ZipFile) -> None:
+        """Index training frames by increasing ID at the first usable resolution."""
         self.archive = archive
         manifest = json.loads(archive.read("manifest.json"))
         if manifest.get("format") != "pocket-scan" or manifest.get("version") != 1:
@@ -36,12 +47,12 @@ class Capture:
         self.depth_scale = np.float32(manifest["depthScale"])
         if not np.isfinite(self.depth_scale) or self.depth_scale <= 0:
             raise ValueError("Invalid .pscan depthScale")
-        self.views = []
+        self.views: list[View] = []
         for frame in sorted(manifest["frames"], key=lambda frame: frame["id"]):
             if frame["id"] >= 1_000_000_000:  # Mesh-only coverage frame.
                 continue
             pose = np.asarray(frame["pose"], dtype=np.float32).reshape(4, 4)
-            intrinsics = tuple(float(frame[key]) for key in ("fx", "fy", "cx", "cy"))
+            intrinsics = (float(frame["fx"]), float(frame["fy"]), float(frame["cx"]), float(frame["cy"]))
             if not np.isfinite(pose).all() or not np.isfinite(intrinsics).all():
                 raise ValueError(f"Invalid camera calibration for frame {frame['id']}")
             self.views.append(View(
@@ -58,21 +69,31 @@ class Capture:
         ]
 
     def color(self, view: View) -> Image.Image:
+        """Decode an RGB image and check its dimensions against the manifest."""
         with self.archive.open(view.color) as stream, Image.open(stream) as image:
             if image.size != (view.width, view.height):
                 raise ValueError(f"Unexpected PNG dimensions for frame {view.id}")
             return image.convert("RGB")
 
-    def raw_depth(self, view: View) -> np.ndarray:
+    def raw_depth(self, view: View) -> NDArray[np.uint16]:
+        """Read the H×W little-endian Z16 image in the original sensor units."""
         raw = self.archive.read(view.depth)
         if len(raw) != view.height * view.width * 2:
             raise ValueError(f"Unexpected Z16 size for frame {view.id}")
         return np.frombuffer(raw, dtype="<u2").reshape(view.height, view.width)
 
-    def depth(self, view: View) -> np.ndarray:
+    def depth(self, view: View) -> NDArray[np.float32]:
+        """Convert axial depth to metres, preserving zeros for missing readings."""
         return self.raw_depth(view).astype(np.float32) / self.depth_scale
 
-    def images(self, view: View, size: tuple[int, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    def images(
+        self, view: View, size: tuple[int, int] | None = None,
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        """Return H×W×3 RGB in [0, 1] and H×W depth in metres.
+
+        The optional size is (width, height). Color uses box filtering and depth
+        uses the nearest sample to avoid blending across occlusion boundaries.
+        """
         color = self.color(view)
         depth = self.depth(view)
         if size is not None and size != color.size:
@@ -84,13 +105,15 @@ class Capture:
             depth = depth[np.ix_(y, x)]
         return np.asarray(color, dtype=np.float32) / np.float32(255), depth
 
-    def seed(self, budget: int, mesh: Path | None = None):
+    def seed(self, budget: int, mesh: Path | None = None) -> tuple[NDArray[np.float32], float]:
+        """Return up to budget seed rows and the mesh voxel size in metres."""
         loaded = self.training_mesh(budget, mesh)
         return loaded.seed, loaded.voxel
 
     def training_mesh(
         self, budget: int, mesh: Path | None = None, *, include_coverage: bool = False,
     ) -> TrainingMesh:
+        """Load the supplied PLY or fall back to mesh.ply in the archive."""
         if mesh is not None:
             with mesh.open("rb") as stream:
                 return read_training_mesh(stream, budget, include_coverage=include_coverage)
@@ -100,13 +123,21 @@ class Capture:
             return read_training_mesh(stream, budget, include_coverage=include_coverage)
 
 
-def mesh_seed(stream, budget: int):
+def mesh_seed(stream: IO[bytes], budget: int) -> tuple[NDArray[np.float32], float]:
+    """Read seed rows and voxel size in metres from an open binary PLY stream."""
     mesh = read_training_mesh(stream, budget)
     return mesh.seed, mesh.voxel
 
 
-def read_training_mesh(stream, budget: int, *, include_coverage: bool = False) -> TrainingMesh:
-    """Port of Volume::readMeshSeed and MeshSeed for the app's binary PLY."""
+def read_training_mesh(
+    stream: IO[bytes], budget: int, *, include_coverage: bool = False,
+) -> TrainingMesh:
+    """Read a binary Pocket Scanner PLY in Android seed order.
+
+    Merge coincident vertices and average their normals and colors. Optional
+    coverage samples include all usable vertices and triangle centers before
+    the seed budget is applied.
+    """
     if stream.readline().strip() != b"ply":
         raise ValueError("Expected a Pocket Scanner PLY mesh")
     vertex_count = face_count = 0

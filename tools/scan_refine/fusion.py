@@ -1,16 +1,28 @@
 """Re-integrate the RGB-D views and write an independent Pocket Scanner package."""
 
 import json
+from collections.abc import Sequence
+from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
+from numpy.typing import NDArray
 from scipy import ndimage
 from skimage.measure import marching_cubes
 
+from tools.splat_training.capture import Capture
+
+from .arrays import DepthMap, Poses
 from .matching import unproject
 
 
-def ply(vertices, colors, faces, voxel):
+def ply(
+    vertices: NDArray[np.float64],
+    colors: NDArray[np.float64],
+    faces: NDArray[np.int32],
+    voxel: float,
+) -> bytes:
+    """Encode XYZ vertices in metres, RGB in [0, 255] and triangles as binary PLY."""
     header = f"""ply
 format binary_little_endian 1.0
 comment voxel {voxel:.6f}
@@ -34,16 +46,24 @@ end_header
     return header.encode() + v.tobytes() + f.tobytes()
 
 
-def integrate(capture, poses, depths, voxel):
+def integrate(
+    capture: Capture,
+    poses: Poses,
+    depths: Sequence[DepthMap],
+    voxel: float,
+) -> bytes:
     """Project nearby voxel centers, accumulating signed distances and surface colors."""
     y, x = np.mgrid[0 : capture.height : 6, 0 : capture.width : 6]
-    samples = []
+    sample_batches = []
     for v, z, p in zip(capture.views, depths, poses):
         d = z[y, x]
         good = (d > 0.2) & (d < 6)
         xyz = unproject(np.column_stack((x[good], y[good])), d[good], v.intrinsics)
-        samples.append(np.rint((xyz @ p[:3, :3].T + p[:3, 3]) / voxel).astype(np.int32))
-    samples = np.vstack(samples)
+        sample_batches.append(
+            np.rint((xyz @ p[:3, :3].T + p[:3, 3]) / voxel).astype(np.int32)
+        )
+    samples = np.vstack(sample_batches)
+    del sample_batches
     if not len(samples):
         raise ValueError("No valid depth samples")
     origin = samples.min(0) - 2
@@ -94,7 +114,8 @@ def integrate(capture, poses, depths, voxel):
     return ply((vertices + origin) * voxel, color, faces, voxel)
 
 
-def save(capture, poses, mesh, output):
+def save(capture: Capture, poses: Poses, mesh: bytes, output: Path) -> None:
+    """Create a new .pscan with refined poses, replacement PLY and original frame bytes."""
     manifest = json.loads(capture.archive.read("manifest.json"))
     by_id = {v.id: p for v, p in zip(capture.views, poses)}
     for frame in manifest["frames"]:

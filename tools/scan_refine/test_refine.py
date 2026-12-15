@@ -21,7 +21,10 @@ from .solver import action, residuals, solve
 
 
 class GeometryTest(unittest.TestCase):
-    def test_jacobian(self):
+    """Synthetic correspondence and pose checks with known camera motion."""
+
+    def test_jacobian(self) -> None:
+        """Compare the analytical SE(3) action to a small finite displacement."""
         point = np.array([[0.2, -0.1, 2.0]])
         delta = np.array([0.01, -0.02, 0.04, 0.03, 0.08, -0.06])
         eps = 1e-6
@@ -30,13 +33,15 @@ class GeometryTest(unittest.TestCase):
             (moved - point) / eps, action(point) @ delta, atol=1e-7
         )
 
-    def test_mutual_matches_reject_duplicates(self):
+    def test_mutual_matches_reject_duplicates(self) -> None:
+        """Reject ambiguous duplicate descriptors while retaining unique pairs."""
         x = np.eye(3)
         a, b = mutual(x, x[[1, 2, 2, 0]], 0.9)
         np.testing.assert_array_equal(a, [0, 1])
         np.testing.assert_array_equal(b, [3, 0])
 
-    def test_ransac(self):
+    def test_ransac(self) -> None:
+        """Check the exact inlier mask and reject scale changes and collinear samples."""
         rng = np.random.default_rng(42)
         points = rng.uniform(-0.6, 0.6, (60, 3)) + [0, 0, 2]
         other = Rotation.from_rotvec([0.1, 0.2, -0.2]).apply(points) + [0.1, 0, 0.2]
@@ -48,7 +53,8 @@ class GeometryTest(unittest.TestCase):
         line[:, 0] = np.arange(len(points))
         self.assertIsNone(verify(line, line, 12, 42))
 
-    def test_loops_and_holdout(self):
+    def test_loops_and_holdout(self) -> None:
+        """Keep long-range neighbors and ensure held-out edges never enter the fit set."""
         poses = np.tile(np.eye(4), (36, 1, 1))
         poses[1:-1, :3, :3] = Rotation.from_rotvec([0, np.pi, 0]).as_matrix()
         edges = candidates(poses)
@@ -58,7 +64,8 @@ class GeometryTest(unittest.TestCase):
         self.assertGreater(len(test), 0)
         self.assertFalse(set(map(tuple, train)) & set(map(tuple, test)))
 
-    def test_drift_recovery_with_outliers(self):
+    def test_drift_recovery_with_outliers(self) -> None:
+        """Recover coincident cameras despite bad matches while keeping the first pose fixed."""
         poses = np.tile(np.eye(4), (4, 1, 1))
         poses[:, 0, 3] = [0, 0.08, 0.15, 0.25]
         poses[-1, :3, :3] = Rotation.from_rotvec([0, 0.04, 0.025]).as_matrix()
@@ -79,12 +86,17 @@ class GeometryTest(unittest.TestCase):
         self.assertLess(
             np.median(np.linalg.norm(residuals(result, pairs), axis=1)), 0.005
         )
-        self.assertLess(measure(result, pairs, intrinsics)["median_px"], 0.2)
+        metrics = measure(result, pairs, intrinsics)
+        assert metrics is not None
+        self.assertLess(metrics["median_px"], 0.2)
         np.testing.assert_allclose(np.linalg.det(result[:, :3, :3]), 1.0, atol=1e-8)
 
 
 class PackageTest(unittest.TestCase):
-    def test_reintegrate_and_reopen(self):
+    """Round-trip a synthetic scan through mesh integration and packaging."""
+
+    def test_reintegrate_and_reopen(self) -> None:
+        """Verify surface depth, color, updated poses and byte-exact input frames."""
         package = BytesIO()
         color = BytesIO()
         Image.new("RGB", (64, 64), (10, 60, 220)).save(color, "PNG")
@@ -92,6 +104,7 @@ class PackageTest(unittest.TestCase):
         frames = []
         with ZipFile(package, "w") as archive:
             for i in range(3):
+                color_path, depth_path = f"frames/{i}.png", f"frames/{i}.z16"
                 frame = {
                     "width": 64,
                     "height": 64,
@@ -101,12 +114,12 @@ class PackageTest(unittest.TestCase):
                     "fy": 50,
                     "cx": 32,
                     "cy": 32,
-                    "color": f"frames/{i}.png",
-                    "depth": f"frames/{i}.z16",
+                    "color": color_path,
+                    "depth": depth_path,
                 }
                 frames.append(frame)
-                archive.writestr(frame["color"], color.getvalue())
-                archive.writestr(frame["depth"], depth)
+                archive.writestr(color_path, color.getvalue())
+                archive.writestr(depth_path, depth)
             archive.writestr(
                 "manifest.json",
                 json.dumps(

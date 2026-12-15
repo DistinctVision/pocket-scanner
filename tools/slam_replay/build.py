@@ -2,17 +2,17 @@
 
 import argparse
 import os
-from pathlib import Path
 import platform
 import subprocess
 import tarfile
-
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "pocket-scanner" / "slam-replay"
 
 
 def download(url: str, output: Path) -> Path:
+    """Reuse a cached file or rename a completed download into place."""
     if not output.is_file():
         output.parent.mkdir(parents=True, exist_ok=True)
         partial = output.with_suffix(output.suffix + ".part")
@@ -28,7 +28,8 @@ def download(url: str, output: Path) -> Path:
     return output
 
 
-def build(source: Path, directory: Path, jobs: int, *options: str, install: bool = False):
+def build(source: Path, directory: Path, jobs: int, *options: str, install: bool = False) -> None:
+    """Configure a Ninja release build, compile it and optionally install it."""
     subprocess.run([
         "cmake", "-S", str(source), "-B", str(directory), "-G", "Ninja",
         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", *options,
@@ -38,7 +39,8 @@ def build(source: Path, directory: Path, jobs: int, *options: str, install: bool
         subprocess.run(["cmake", "--install", str(directory)], check=True)
 
 
-def clone(url: str, tag: str, destination: Path):
+def clone(url: str, tag: str, destination: Path) -> None:
+    """Shallow-clone a pinned tag if the cache directory is absent."""
     if not destination.is_dir():
         subprocess.run([
             "git", "clone", "--depth", "1", "--branch", tag, url, str(destination),
@@ -46,13 +48,15 @@ def clone(url: str, tag: str, destination: Path):
 
 
 def brew_prefix(package: str) -> Path:
+    """Locate an installed Homebrew dependency or report the missing formula."""
     path = Path(subprocess.check_output(["brew", "--prefix", package], text=True).strip())
     if not path.is_dir():
         raise FileNotFoundError(f"Install the Homebrew formula {package} before building")
     return path
 
 
-def desktop_options(prefix: Path):
+def desktop_options(prefix: Path) -> list[str]:
+    """Build CMake search paths and platform-specific OpenMP options."""
     prefixes = [prefix]
     options = []
     if platform.system() == "Darwin":
@@ -68,7 +72,8 @@ def desktop_options(prefix: Path):
     return ["-DCMAKE_PREFIX_PATH=" + ";".join(map(str, prefixes)), *options]
 
 
-def install_stella(cache: Path, prefix: Path, jobs: int, options: list[str]):
+def install_stella(cache: Path, prefix: Path, jobs: int, options: list[str]) -> None:
+    """Build pinned Stella dependencies and patch the cached checkout for headless replay."""
     install = f"-DCMAKE_INSTALL_PREFIX={prefix}"
     eigen = cache / "eigen-3.4.0"
     if not (prefix / "share/eigen3/cmake/Eigen3Config.cmake").is_file():
@@ -76,8 +81,8 @@ def install_stella(cache: Path, prefix: Path, jobs: int, options: list[str]):
             "https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz",
             cache / "eigen-3.4.0.tar.gz",
         )
-        with tarfile.open(archive, "r:gz") as source:
-            source.extractall(cache, filter="data")
+        with tarfile.open(archive, "r:gz") as archive_file:
+            archive_file.extractall(cache, filter="data")
         build(eigen, cache / "build-eigen", jobs, install, "-DBUILD_TESTING=OFF",
               "-DEIGEN_BUILD_DOC=OFF", install=True)
 
@@ -117,11 +122,13 @@ def install_stella(cache: Path, prefix: Path, jobs: int, options: list[str]):
 
 
 def native_library(cache: Path) -> Path:
+    """Return the platform-specific path to the replay bridge in the build cache."""
     extension = ".dylib" if platform.system() == "Darwin" else ".so"
     return cache / "native" / ("libpocket_slam_replay" + extension)
 
 
-def main():
+def main() -> None:
+    """Build the desktop replay library and print its path."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--stella-prefix", type=Path, help="Reuse an installed Stella 0.7.0 prefix")

@@ -5,10 +5,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
+
+DensityPlan = tuple[NDArray[np.intp], NDArray[np.bool_], NDArray[np.bool_], bool]
 
 
 @dataclass(frozen=True)
 class Hyper:
+    """Android SplatHyper defaults and schedules indexed by completed optimizer steps."""
+
     lrMean: float = 1.6e-4
     lrMeanEnd: float = 0.01
     lrScale: float = 5e-3
@@ -44,30 +49,41 @@ class Hyper:
     seedThin: float = 0.1
     extentFloor: float = 1.0
 
-    def mean_rate(self, step, horizon):
+    def mean_rate(self, step: int, horizon: int) -> float:
+        """Decay the position learning rate over the Gaussian update horizon."""
         return self.lrMean * self.lrMeanEnd ** min(1.0, step / horizon)
 
-    def color_rate(self, step, horizon):
+    def color_rate(self, step: int, horizon: int) -> float:
+        """Scale the RGB learning rate over the Gaussian update horizon."""
         return self.lrColor * self.lrColorEnd ** min(1.0, step / horizon)
 
-    def grid_rate(self, step, horizon):
+    def grid_rate(self, step: int, horizon: int) -> float:
+        """Warm up the bilateral grid rate linearly, then decay it exponentially."""
         warm = max(1, min(self.gridWarmMax, horizon // max(1, self.gridWarmDivisor)))
         if step <= warm:
             return self.lrGrid * (self.lrGridStart + (1 - self.lrGridStart) * step / warm)
         return self.lrGrid * self.lrGridEnd ** min(1.0, (step - warm) / max(1, horizon - warm))
 
-    def density_step(self, step):
+    def density_step(self, step: int) -> bool:
+        """Check the inclusive densification window and update interval."""
         return (self.densifyFrom <= step <= self.densifyUntil
                 and self.densifyInterval > 0 and step % self.densifyInterval == 0)
 
 
-def logit(opacity):
+def logit(opacity: float) -> float:
+    """Convert opacity to finite log odds by clamping away from zero and one."""
     opacity = min(1 - 1e-4, max(1e-4, opacity))
     return math.log(opacity / (1 - opacity))
 
 
-def seed_gaussians(seed, voxel, hyper):
-    # Four float4 fields in the order of the Slang Gauss struct.
+def seed_gaussians(
+    seed: NDArray[np.float32], voxel: float, hyper: Hyper,
+) -> tuple[NDArray[np.float32], float]:
+    """Convert N×9 mesh seeds to N×16 Slang Gauss rows and a scene extent in metres.
+
+    Each row packs position and opacity logit, RGB, an XYZW quaternion and
+    log scales into four float4 fields. The thin axis follows the mesh normal.
+    """
     gauss = np.zeros((len(seed), 16), dtype=np.float32)
     gauss[:, :3] = seed[:, :3]
     gauss[:, 3] = logit(hyper.seedOpacity)
@@ -86,7 +102,10 @@ def seed_gaussians(seed, voxel, hyper):
     return gauss, extent
 
 
-def split_offsets(parent, indices, step):
+def split_offsets(
+    parent: NDArray[np.float32], indices: NDArray[np.intp], step: int,
+) -> NDArray[np.float32]:
+    """Draw two repeatable world-space offsets per parent, shaped N×2×3."""
     # Same per-parent uint32 LCG and Box–Muller draws as the Android trainer.
     rng = np.uint32(0x9E3779B9) ^ (indices.astype(np.uint32) * np.uint32(747796405)) ^ np.uint32(step)
     local = np.empty((len(parent), 2, 3), dtype=np.float32)
@@ -103,7 +122,14 @@ def split_offsets(parent, indices, step):
     return local + 2 * np.cross(xyz, np.cross(xyz, local) + w * local)
 
 
-def density_plan(gauss, stats, step, budget, extent, hyper):
+def density_plan(
+    gauss: NDArray[np.float32],
+    stats: NDArray[np.float32],
+    step: int,
+    budget: int,
+    extent: float,
+    hyper: Hyper,
+) -> DensityPlan:
     """Return survivor indices in Adam order, with clone/split masks per survivor."""
     scale = np.exp(gauss[:, 12:15]).max(axis=1)
     opacity = 1 / (1 + np.exp(-np.clip(gauss[:, 3], -20, 20)))
@@ -126,7 +152,15 @@ def density_plan(gauss, stats, step, budget, extent, hyper):
     return keep, duplicate, split, reset
 
 
-def apply_density(gauss, moment, velocity, plan, step, hyper):
+def apply_density(
+    gauss: NDArray[np.float32],
+    moment: NDArray[np.float32],
+    velocity: NDArray[np.float32],
+    plan: DensityPlan,
+    step: int,
+    hyper: Hyper,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+    """Return resized Gaussian and Adam arrays with fresh moments for new children."""
     keep, duplicate, split, reset = plan
     repeats = 1 + duplicate.astype(np.int64)
     first = np.cumsum(repeats) - repeats
@@ -149,7 +183,8 @@ def apply_density(gauss, moment, velocity, plan, step, hyper):
     return values, moment, velocity
 
 
-def write_ply(path: Path, gauss):
+def write_ply(path: Path, gauss: NDArray[np.float32]) -> None:
+    """Write a binary splat PLY with DC color coefficients and WXYZ quaternions."""
     names = (
         "x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2", "opacity",
         "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3",

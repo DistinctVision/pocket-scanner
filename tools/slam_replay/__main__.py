@@ -2,22 +2,50 @@
 
 import argparse
 import csv
-from dataclasses import dataclass
 import json
 import math
 import os
-from pathlib import Path
 import tarfile
-from tempfile import TemporaryDirectory
 import time
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, TypedDict
 from zipfile import BadZipFile
 
 import numpy as np
 import yaml
+from numpy.typing import NDArray
 
 from .build import DEFAULT_CACHE, download, native_library
 from .inputs import Sequence, open_sequence
 from .native import NeuralMatcher, Tracker
+
+Occlusion = tuple[float, float]
+StellaConfig = dict[str, Any]  # Preserve additional user-defined YAML sections.
+
+
+class Recovery(TypedDict):
+    """Time of recovery, duration of tracking loss and method used."""
+
+    timestamp: float
+    lost_ms: float
+    via: str
+
+
+class Summary(TypedDict):
+    """Statistics for one tracker mode and occlusion profile."""
+
+    frames: int
+    tracked_frames: int
+    lost_frames: int
+    occluded_frames: int
+    median_frame_ms: float
+    p95_frame_ms: float
+    ate_rmse_m: float | None
+    neural_attempts: int
+    submitted_priors: int
+    recoveries: list[Recovery]
 
 
 _MODELS = Path(__file__).resolve().parents[2] / "android/app/src/main/assets/slam"
@@ -29,6 +57,8 @@ _DEMO_OCCLUSIONS = [(6.0, 6.35), (12.0, 12.65), (18.0, 18.70), (24.0, 24.65)]
 
 @dataclass(frozen=True)
 class Sample:
+    """One replay frame with time in seconds and an optional row-major 4×4 pose."""
+
     timestamp: float
     occluded: bool
     state: str
@@ -42,6 +72,7 @@ class Sample:
 
 
 def demo_sequence(cache: Path) -> Path:
+    """Extract the TUM fr1/xyz demo once and return the cached dataset directory."""
     dataset = cache / _DEMO_NAME
     if not dataset.is_dir():
         archive = download(_DEMO_URL, cache / (_DEMO_NAME + ".tgz"))
@@ -51,11 +82,12 @@ def demo_sequence(cache: Path) -> Path:
     return dataset
 
 
-def replay_config(sequence: Sequence, custom: dict, neural: bool) -> dict:
+def replay_config(sequence: Sequence, custom: StellaConfig, neural: bool) -> StellaConfig:
+    """Merge sequence calibration and user overrides into a grayscale RGB-D Stella configuration."""
     for section in ("Camera", "Tracking", "Preprocessing", "Feature", "Mapping"):
         if section in custom and not isinstance(custom[section], dict):
             raise ValueError(f"Expected a mapping in Stella's {section} section")
-    camera = sequence.camera | {"setup": "RGBD", "model": "perspective", "depth_threshold": 6.0}
+    camera: StellaConfig = dict(sequence.camera) | {"setup": "RGBD", "model": "perspective", "depth_threshold": 6.0}
     camera.update(custom.get("Camera", {}))
     camera["color_order"] = "Gray"
     camera.setdefault("focal_x_baseline", camera["fx"] * 0.05)
@@ -81,7 +113,21 @@ def replay_config(sequence: Sequence, custom: dict, neural: bool) -> dict:
     }
 
 
-def run_sequence(sequence, config, library, vocab, matcher, occlusions, output, realtime):
+def run_sequence(
+    sequence: Sequence,
+    config: Path,
+    library: Path,
+    vocab: Path,
+    matcher: NeuralMatcher | None,
+    occlusions: list[Occlusion],
+    output: Path,
+    realtime: bool,
+) -> list[Sample]:
+    """Write a per-frame CSV and return samples for the run summary.
+
+    Occlusion windows are inclusive and measured in seconds from the sequence
+    origin. Both grayscale and depth are blanked during these windows.
+    """
     settings = yaml.safe_load(config.read_text())["Camera"]
     shape = settings["rows"], settings["cols"]
     samples = []
@@ -124,12 +170,22 @@ def run_sequence(sequence, config, library, vocab, matcher, occlusions, output, 
     return samples
 
 
-def trajectory_error(samples: list[Sample], common: set[float], truth: np.ndarray) -> float | None:
-    selected = [s for s in samples if s.timestamp in common and truth[0, 0] <= s.timestamp <= truth[-1, 0]]
+def trajectory_error(
+    samples: list[Sample], common: set[float], truth: NDArray[np.float64],
+) -> float | None:
+    """Compute rigidly aligned translation RMSE in metres at shared timestamps.
+
+    At least three tracked samples must fall within the ground-truth interval.
+    """
+    selected = [
+        (s.timestamp, s.pose)
+        for s in samples
+        if s.pose is not None and s.timestamp in common and truth[0, 0] <= s.timestamp <= truth[-1, 0]
+    ]
     if len(selected) < 3:
         return None
-    times = [s.timestamp for s in selected]
-    estimate = np.array([[s.pose[i] for i in (3, 7, 11)] for s in selected])
+    times = [timestamp for timestamp, _ in selected]
+    estimate = np.array([[pose[i] for i in (3, 7, 11)] for _, pose in selected])
     target = np.column_stack([np.interp(times, truth[:, 0], truth[:, i]) for i in (1, 2, 3)])
     estimate -= estimate.mean(axis=0)
     target -= target.mean(axis=0)
@@ -138,9 +194,11 @@ def trajectory_error(samples: list[Sample], common: set[float], truth: np.ndarra
     return float(np.sqrt(np.mean(np.sum((estimate @ rotation - target) ** 2, axis=1))))
 
 
-def summarize(samples: list[Sample], common: set[float], truth: np.ndarray | None) -> dict:
+def summarize(
+    samples: list[Sample], common: set[float], truth: NDArray[np.float64] | None,
+) -> Summary:
+    """Summarize tracking and recovery, excluding startup from timing when possible."""
     attempts = [s for s in samples if s.matches >= 0]
-    recoveries = [s for s in samples if s.recovered_ms is not None]
     elapsed = [s.frame_ms for s in (samples[1:] or samples)]
     return {
         "frames": len(samples),
@@ -154,12 +212,13 @@ def summarize(samples: list[Sample], common: set[float], truth: np.ndarray | Non
         "submitted_priors": sum(s.prior for s in attempts),
         "recoveries": [
             {"timestamp": s.timestamp, "lost_ms": s.recovered_ms, "via": "neural" if s.prior else "orb"}
-            for s in recoveries
+            for s in samples if s.recovered_ms is not None
         ],
     }
 
 
-def occlusion(value: str) -> tuple[float, float]:
+def occlusion(value: str) -> Occlusion:
+    """Parse a finite START:END interval in seconds relative to the replay origin."""
     try:
         begin, end = map(float, value.split(":"))
         if math.isfinite(begin) and math.isfinite(end) and 0 <= begin < end:
@@ -169,7 +228,8 @@ def occlusion(value: str) -> tuple[float, float]:
     raise argparse.ArgumentTypeError("Use START:END in seconds, with 0 <= START < END")
 
 
-def main():
+def main() -> None:
+    """Run the selected tracker modes and compare poses at common tracked timestamps."""
     parser = argparse.ArgumentParser(description=__doc__)
     data = parser.add_mutually_exclusive_group(required=True)
     data.add_argument("dataset", type=Path, nargs="?", help="TUM RGB-D directory or .pscan package")
@@ -208,7 +268,7 @@ def main():
         if not isinstance(custom, dict):
             raise ValueError("The Stella YAML configuration must be a mapping")
         blackouts = args.occlusion or (_DEMO_OCCLUSIONS if args.demo else [])
-        profiles = [("clean", [])] + ([("occlusion", blackouts)] if blackouts else [])
+        profiles: list[tuple[str, list[Occlusion]]] = [("clean", [])] + ([("occlusion", blackouts)] if blackouts else [])
         modes = ("orb", "neural") if args.mode == "both" else (args.mode,)
         output = args.output.expanduser().resolve()
         with open_sequence(dataset, args.min_frame_interval, args.keyframe_fps) as sequence:
@@ -216,7 +276,8 @@ def main():
                 if not any(begin <= t - sequence.origin <= end for t in sequence.timestamps):
                     raise ValueError(f"Occlusion {begin}:{end} does not cover any selected frame")
             output.mkdir(parents=True, exist_ok=False)
-            report = {"dataset": str(dataset), "realtime": not args.unpaced, "occlusions_s": blackouts, "runs": {}}
+            summaries: dict[str, Summary] = {}
+            report = {"dataset": str(dataset), "realtime": not args.unpaced, "occlusions_s": blackouts, "runs": summaries}
             for profile, windows in profiles:
                 runs = {}
                 for mode in modes:
@@ -236,7 +297,7 @@ def main():
                 for mode, samples in runs.items():
                     name = f"{mode}-{profile}"
                     metrics = summarize(samples, common, sequence.ground_truth)
-                    report["runs"][name] = metrics
+                    summaries[name] = metrics
                     print(f"{name}: tracked {metrics['tracked_frames']}/{metrics['frames']}, "
                           f"lost {metrics['lost_frames']}, {len(metrics['recoveries'])} recoveries", flush=True)
             (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")

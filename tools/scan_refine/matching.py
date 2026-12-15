@@ -1,26 +1,47 @@
 """Find co-visible frames and verify RGB-D feature matches in metric space."""
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 
 from tools.slam_replay.native import NeuralMatcher
+from tools.splat_training.capture import Capture, Intrinsics
+
+from .arrays import DepthMap, Indices, Matches, Poses
 
 
 @dataclass
 class Features:
-    xyz: np.ndarray
-    descriptors: np.ndarray
+    """Camera-space XYZ points in metres and the descriptor for each row."""
+
+    xyz: NDArray[np.float64]
+    descriptors: NDArray[np.float32]
 
 
-def unproject(uv, z, intrinsics):
+FrameFeatures = tuple[Features, Features]
+
+
+def unproject(
+    uv: NDArray[np.float32 | np.float64 | np.intp],
+    z: NDArray[np.float32 | np.float64],
+    intrinsics: Intrinsics | NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Lift N pixel coordinates and axial depths to N×3 camera-space points."""
     fx, fy, cx, cy = intrinsics
     return np.column_stack(((uv - (cx, cy)) / (fx, fy), np.ones(len(z)))) * z[:, None]
 
 
-def lift(uv, descriptors, depth, intrinsics):
+def lift(
+    uv: NDArray[np.float32 | np.float64],
+    descriptors: NDArray[np.float32],
+    depth: DepthMap,
+    intrinsics: Intrinsics,
+) -> Features:
+    """Keep descriptors whose 5×5 depth neighborhood gives a stable median."""
     h, w = depth.shape
     x, y = np.rint(uv).astype(int).T
     dx, dy = np.mgrid[-2:3, -2:3].reshape(2, -1)
@@ -32,19 +53,20 @@ def lift(uv, descriptors, depth, intrinsics):
     return Features(unproject(uv[good], z[good], intrinsics), descriptors[good])
 
 
-def extract(capture, depths):
+def extract(capture: Capture, depths: Sequence[DepthMap]) -> Iterator[FrameFeatures]:
+    """Yield XFeat and RootSIFT features, in that order, for each keyframe."""
     models = Path(__file__).resolve().parents[2] / "android/app/src/main/assets/slam"
     net = NeuralMatcher(models)
-    sift = cv2.SIFT_create(nfeatures=650, contrastThreshold=0.015)
+    sift = cv2.SIFT.create(nfeatures=650, contrastThreshold=0.015)
     for view, depth in zip(capture.views, depths):
         gray = np.asarray(capture.color(view).convert("L"))
-        xy, features = net.features(
-            cv2.resize(gray, (384, 288), interpolation=cv2.INTER_AREA)
-        )
+        resized = cv2.resize(gray, (384, 288), interpolation=cv2.INTER_AREA)
+        xy, features = net.features(np.asarray(resized, dtype=np.uint8))
         uv = (xy[0] + 0.5) * np.array(
             [view.width / 384, view.height / 288], np.float32
         ) - 0.5
-        points, desc = sift.detectAndCompute(gray, None)
+        # OpenCV accepts None for an unrestricted mask, omitted in the 4.12 stubs.
+        points, desc = sift.detectAndCompute(gray, None)  # type: ignore[call-overload]
         if desc is None:
             desc = np.empty((0, 128), np.float32)
         rootsift = np.sqrt(desc / (desc.sum(1, keepdims=True) + 1e-8))
@@ -59,7 +81,7 @@ def extract(capture, depths):
         )
 
 
-def candidates(poses):
+def candidates(poses: Poses) -> list[tuple[int, int]]:
     """Use several depths along each optical axis, with temporal non-maximum suppression."""
     origin, axis = poses[:, :3, 3], poses[:, :3, 2]
     cosine = axis @ axis.T
@@ -71,7 +93,7 @@ def candidates(poses):
     n = len(poses)
     pairs = {(i, j) for i in range(n) for j in range(i + 1, min(n, i + 6))}
     for i in range(n):
-        selected = []
+        selected: list[int] = []
         for j in score[i].argsort():
             if score[i, j] > 1.05 or len(selected) >= 12:
                 break
@@ -81,12 +103,21 @@ def candidates(poses):
                 or any(abs(j - k) < 5 for k in selected)
             ):
                 continue
-            selected.append(j)
+            selected.append(int(j))
             pairs.add((min(i, int(j)), max(i, int(j))))
     return sorted(pairs)
 
 
-def mutual(left, right, ratio):
+def mutual(
+    left: NDArray[np.float32 | np.float64],
+    right: NDArray[np.float32 | np.float64],
+    ratio: float,
+) -> tuple[Indices, Indices] | Indices:
+    """Return indices passing mutual nearest-neighbor and ratio tests.
+
+    Unpack as left and right indices. With fewer than two descriptors on
+    either side, the result is an empty 2×0 index array.
+    """
     if min(len(left), len(right)) < 2:
         return np.empty((2, 0), dtype=int)
     scores = left @ right.T
@@ -99,8 +130,11 @@ def mutual(left, right, ratio):
     return a[good], b[good]
 
 
-def rigid(x, y):
-    # Proper rotations only. Depth fixes scale.
+def rigid(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Fit a proper rotation and translation for row vectors y ≈ x @ R + t, optionally batched."""
     a, b = x.mean(-2, keepdims=True), y.mean(-2, keepdims=True)
     u, _, vt = np.linalg.svd((x - a).swapaxes(-1, -2) @ (y - b))
     u[..., :, -1] *= np.linalg.det(u @ vt)[..., None]
@@ -108,8 +142,13 @@ def rigid(x, y):
     return r, b - a @ r
 
 
-def verify(x, y, minimum, seed):
-    """Three-point RANSAC followed by a consensus refit. Reject narrow baselines within a frame."""
+def verify(
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    minimum: int,
+    seed: int,
+) -> NDArray[np.bool_] | None:
+    """Return a RANSAC inlier mask or None for weak or poorly spread matches."""
     if len(x) < minimum:
         return None
     samples = np.random.default_rng(seed).integers(len(x), size=(96, 3))
@@ -121,7 +160,8 @@ def verify(x, y, minimum, seed):
     r, t = rigid(a[valid], b[valid])
     limit = np.minimum(0.09, 0.025 + 0.005 * (x[:, 2] ** 2 + y[:, 2] ** 2))
 
-    def error(r, t):
+    def error(r: NDArray[np.float64], t: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Normalize each alignment error by its depth-dependent inlier threshold."""
         return np.linalg.norm(x @ r + t - y, axis=-1) / limit
 
     errors = error(r, t)
@@ -141,11 +181,17 @@ def verify(x, y, minimum, seed):
     return mask
 
 
-def match_pair(i, j, features, poses):
+def match_pair(
+    i: int,
+    j: int,
+    features: Sequence[FrameFeatures],
+    poses: Poses,
+) -> Matches | None:
+    """Return up to 64 verified correspondences or None for a rejected frame pair."""
     rows = []
     for left, right, ratio in zip(features[i], features[j], (0.9, 0.83)):
-        a, b = mutual(left.descriptors, right.descriptors, ratio)
-        rows.append(np.column_stack((left.xyz[a], right.xyz[b])))
+        left_ids, right_ids = mutual(left.descriptors, right.descriptors, ratio)
+        rows.append(np.column_stack((left.xyz[left_ids], right.xyz[right_ids])))
     points = np.vstack(rows)
     loop = j - i >= 20
     mask = verify(points[:, :3], points[:, 3:], 12 if loop else 7, i * len(poses) + j)

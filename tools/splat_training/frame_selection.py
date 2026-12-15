@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from math import cos, radians
 
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 
 from .capture import Capture, View
@@ -28,6 +29,8 @@ NEIGHBOR_Y, NEIGHBOR_X = np.indices((3, 3)).reshape(2, 9) - 1
 
 @dataclass(frozen=True)
 class FrameSelection:
+    """Indices into the input views and surface support counts before and after pruning."""
+
     kept_indices: tuple[int, ...]
     dropped_indices: tuple[int, ...]
     unverified_indices: tuple[int, ...]
@@ -39,16 +42,22 @@ class FrameSelection:
 
 @dataclass(frozen=True)
 class Observation:
-    indices: np.ndarray
-    distances: np.ndarray
+    """Surface samples visible in one view, their ranges in metres and view quality."""
+
+    indices: NDArray[np.intp]
+    distances: NDArray[np.float32]
     depth_agreement: float
     sharpness: float
 
 
 def observe_depth(
-    view: View, depth: np.ndarray, points: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Project world samples and retain those supported by the measured Z16."""
+    view: View, depth: NDArray[np.float32], points: NDArray[np.float32],
+) -> tuple[NDArray[np.intp], NDArray[np.float32], float]:
+    """Project world samples and test their depth against nearby measurements.
+
+    Return supported indices, distances in metres and the fraction of
+    comparable projections that agree with the measured depth.
+    """
     if len(points) == 0:
         return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.float32), 0.0
     indices, distances = [], []
@@ -88,6 +97,7 @@ def observe_depth(
 
 
 def image_sharpness(image: Image.Image) -> float:
+    """Score fine detail by the 85th percentile of the absolute image Laplacian."""
     gray = np.asarray(image.convert("L").resize((320, 240), Image.Resampling.BOX), dtype=np.float32)
     laplacian = (
         gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:]
@@ -96,7 +106,10 @@ def image_sharpness(image: Image.Image) -> float:
     return float(np.quantile(np.abs(laplacian), 0.85))
 
 
-def pair_samples(lookup: np.ndarray, other: Observation, baseline_squared: float) -> np.ndarray:
+def pair_samples(
+    lookup: NDArray[np.float32], other: Observation, baseline_squared: float,
+) -> NDArray[np.intp]:
+    """Find shared samples with enough parallax given squared camera spacing in m²."""
     left = lookup[other.indices]
     right = other.distances
     # Law of cosines with a cancellation-resistant minimum baseline term.
@@ -105,9 +118,15 @@ def pair_samples(lookup: np.ndarray, other: Observation, baseline_squared: float
 
 
 def prune_views(
-    patches: np.ndarray, poses: np.ndarray, observations: list[Observation], order: list[int],
+    patches: NDArray[np.intp], poses: NDArray[np.float32],
+    observations: list[Observation], order: list[int],
     *, near_position: float = NEAR_POSITION_M, near_rotation: float = NEAR_ROTATION_DEGREES,
 ) -> FrameSelection:
+    """Try removing views in order while preserving patch and global support.
+
+    Each verified camera must retain a representative within near_position
+    metres and near_rotation degrees. Unverified views are always kept.
+    """
     count = len(observations)
     sample_count = len(patches)
     patch_count = int(patches.max()) + 1 if sample_count else 0
@@ -200,9 +219,10 @@ def prune_views(
 
 
 def select_training_frames(
-    capture: Capture, views: list[View], points: np.ndarray, voxel: float,
+    capture: Capture, views: list[View], points: NDArray[np.float32], voxel: float,
     *, near_position: float = NEAR_POSITION_M, near_rotation: float = NEAR_ROTATION_DEGREES,
 ) -> FrameSelection:
+    """Rank views by depth agreement and sharpness, then prune against mesh samples."""
     if not views:
         return FrameSelection((), (), (), 0, 0, 0, 0)
     observations = []
