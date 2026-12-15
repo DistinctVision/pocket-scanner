@@ -1,0 +1,2 @@
+-r ../scan_refine/requirements.txt
+onnx>=1.17,<2
