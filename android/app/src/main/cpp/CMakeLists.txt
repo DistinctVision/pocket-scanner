@@ -8,7 +8,7 @@ if(NOT OpenCV_DIR)
     set(OpenCV_DIR "${STELLA_PREFIX}/sdk/native/jni")
 endif()
 
-find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d features2d)
 
 # Link the stripped copies. They live outside jniLibs: AGP packages a shared
 # library it links, and jniLibs holds only the libraries this .so does not name.
@@ -31,6 +31,14 @@ target_link_libraries(pocket_slam
     "${SLAM_LIBS}/libg2o_stuff.so"
     "${SLAM_LIBS}/libg2o_types_sim3.so"
     log)
+
+add_library(pocket_rgbd SHARED rgbd/jni.cpp rgbd/matching.cpp rgbd/solver.cpp)
+target_include_directories(pocket_rgbd PRIVATE "${STELLA_PREFIX}/include/eigen3" ${OpenCV_INCLUDE_DIRS})
+target_compile_features(pocket_rgbd PRIVATE cxx_std_17)
+target_link_libraries(pocket_rgbd
+    "${SLAM_LIBS}/libopencv_features2d.so"
+    "${SLAM_LIBS}/libopencv_imgproc.so"
+    "${SLAM_LIBS}/libopencv_core.so")
 
 find_program(GLSLC glslc
     PATHS "${ANDROID_NDK}/shader-tools/linux-x86_64"

@@ -49,13 +49,13 @@ do
 done
 stage "$NDK/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/19/lib/linux/aarch64/libomp.so"
 
-# AGP packages Stella and the OpenCV modules linked by pocket_slam from CMake.
+# AGP packages Stella and the OpenCV modules linked by pocket_slam and pocket_rgbd from CMake.
 rm -rf "$JNI"
 mkdir -p "$JNI"
 for lib in "$DEST"/*.so; do
     name="$(basename "$lib")"
     case "$name" in
-        libstella_vslam.so|libopencv_imgproc.so|libopencv_core.so|libopencv_calib3d.so) ;;
+        libstella_vslam.so|libopencv_imgproc.so|libopencv_core.so|libopencv_calib3d.so|libopencv_features2d.so) ;;
         *) cp -f "$lib" "$JNI/$name" ;;
     esac
 done

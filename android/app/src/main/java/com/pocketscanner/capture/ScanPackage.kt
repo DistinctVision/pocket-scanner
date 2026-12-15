@@ -175,53 +175,57 @@ internal object ScanPackage {
             } else {
                 meshOut.delete()
             }
-            val manifestEntry = zip.getEntry("manifest.json") ?: error("Not a scan package")
-            val manifest = JSONObject(zip.getInputStream(manifestEntry).bufferedReader().readText())
-            if (manifest.optString("format") != "pocket-scan") error("Not a scan package")
-            if (manifest.optInt("version") != 1) error("Unsupported scan package")
-            val depthScale = manifest.getDouble("depthScale").toFloat()
-            prepare(
-                ScanHeader(
-                    manifest.optInt("voxelCm", 8),
-                    manifest.optInt("reviewVoxelCm", 2),
+            readFrames(zip, prepare, accept)
+        }
+    }
+
+    internal fun readFrames(zip: ZipFile, prepare: (ScanHeader) -> Unit, accept: (PackageFrame) -> Unit) {
+        val manifestEntry = zip.getEntry("manifest.json") ?: error("Not a scan package")
+        val manifest = JSONObject(zip.getInputStream(manifestEntry).bufferedReader().readText())
+        if (manifest.optString("format") != "pocket-scan") error("Not a scan package")
+        if (manifest.optInt("version") != 1) error("Unsupported scan package")
+        val depthScale = manifest.getDouble("depthScale").toFloat()
+        prepare(
+            ScanHeader(
+                manifest.optInt("voxelCm", 8),
+                manifest.optInt("reviewVoxelCm", 2),
+                depthScale,
+            ),
+        )
+        val listed = manifest.getJSONArray("frames")
+        var count = 0
+        for (index in 0 until listed.length()) {
+            val frame = listed.getJSONObject(index)
+            val id = frame.getInt("id")
+            val width = frame.getInt("width")
+            val height = frame.getInt("height")
+            val poseJson = frame.getJSONArray("pose")
+            if (poseJson.length() != 16) error("Frame $id has no pose")
+            val pose = FloatArray(16) { poseJson.getDouble(it).toFloat() }
+            val colorName = frame.getString("color")
+            val depthName = frame.getString("depth")
+            require(safeEntry(colorName) && safeEntry(depthName)) { "Bad frame path" }
+            val png = entryBytes(zip, colorName)
+            val z16 = entryBytes(zip, depthName)
+            if (z16.size != width * height * 2) error("Frame $id depth size")
+            accept(
+                PackageFrame(
+                    id,
+                    width,
+                    height,
+                    frame.getDouble("fx").toFloat(),
+                    frame.getDouble("fy").toFloat(),
+                    frame.getDouble("cx").toFloat(),
+                    frame.getDouble("cy").toFloat(),
                     depthScale,
+                    pose,
+                    rgb(png, width, height),
+                    z16,
                 ),
             )
-            val listed = manifest.getJSONArray("frames")
-            var count = 0
-            for (index in 0 until listed.length()) {
-                val frame = listed.getJSONObject(index)
-                val id = frame.getInt("id")
-                val width = frame.getInt("width")
-                val height = frame.getInt("height")
-                val poseJson = frame.getJSONArray("pose")
-                if (poseJson.length() != 16) error("Frame $id has no pose")
-                val pose = FloatArray(16) { poseJson.getDouble(it).toFloat() }
-                val colorName = frame.getString("color")
-                val depthName = frame.getString("depth")
-                require(safeEntry(colorName) && safeEntry(depthName)) { "Bad frame path" }
-                val png = entryBytes(zip, colorName)
-                val z16 = entryBytes(zip, depthName)
-                if (z16.size != width * height * 2) error("Frame $id depth size")
-                accept(
-                    PackageFrame(
-                        id,
-                        width,
-                        height,
-                        frame.getDouble("fx").toFloat(),
-                        frame.getDouble("fy").toFloat(),
-                        frame.getDouble("cx").toFloat(),
-                        frame.getDouble("cy").toFloat(),
-                        depthScale,
-                        pose,
-                        rgb(png, width, height),
-                        z16,
-                    ),
-                )
-                count++
-            }
-            if (count == 0) error("The package has no frames")
+            count++
         }
+        if (count == 0) error("The package has no frames")
     }
 
     private fun putBytes(zip: ZipOutputStream, name: String, bytes: ByteArray) {

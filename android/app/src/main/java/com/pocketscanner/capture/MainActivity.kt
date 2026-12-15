@@ -547,6 +547,8 @@ internal fun RefineScreen(
     onView: (FloatArray, Float, Float, Float, Float, Int, Int) -> Unit,
     onSettings: () -> Unit,
     onBack: () -> Unit,
+    onOptimize: () -> Unit,
+    onCancelRgbd: () -> Unit,
     onSplat: () -> Unit,
     onSave: () -> Unit,
     onScans: () -> Unit,
@@ -583,6 +585,7 @@ internal fun RefineScreen(
     }
     LaunchedEffect(ui.phase) {
         if (ui.phase != "review") return@LaunchedEffect
+        meshPending = chunkPending()
         repeat(8) {
             val pose = firstPose()
             if (pose != null) {
@@ -629,7 +632,7 @@ internal fun RefineScreen(
                         label = { Text("Scans") },
                         selected = false,
                         onClick = {
-                            if (ui.saving) return@NavigationDrawerItem
+                            if (refining || ui.saving) return@NavigationDrawerItem
                             scope.launch { drawerState.close() }
                             onScans()
                         },
@@ -639,7 +642,7 @@ internal fun RefineScreen(
         },
     ) {
     BackHandler(enabled = menuOpen && !ui.saving) { scope.launch { drawerState.close() } }
-    BackHandler(enabled = ui.saving) {}
+    BackHandler(enabled = ui.saving || refining) { if (ui.canCancelRgbd) onCancelRgbd() }
     Box(Modifier.fillMaxSize().background(scheme.background)) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
@@ -690,20 +693,27 @@ internal fun RefineScreen(
                         )
                     }
                     Trackball(enabled = true) { dx, dy -> gestures.flyBy(-dy * 0.008f, dx * 0.008f) }
-                    FilledTonalButton(
-                        onClick = { firstPose()?.let { gestures.snap(it) } },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("First frame") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { firstPose()?.let { gestures.snap(it) } },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("First frame") }
+                        FilledTonalButton(
+                            onClick = onOptimize,
+                            enabled = review && ui.framesOnDisk && !ui.saving && meshPending == 0,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Optimize RGB-D") }
+                    }
                     Button(
                         onClick = onSave,
-                        enabled = ui.framesOnDisk,
+                        enabled = review && ui.framesOnDisk && !ui.saving,
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Save") }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(onClick = onBack, modifier = Modifier.weight(1f)) { Text("Back") }
                         Button(
                             onClick = onSplat,
-                            enabled = ui.framesOnDisk && meshPending == 0,
+                            enabled = review && ui.framesOnDisk && !ui.saving && meshPending == 0,
                             modifier = Modifier.weight(1f),
                         ) { Text("Start splatting") }
                     }
@@ -727,6 +737,9 @@ internal fun RefineScreen(
                     progress = { ui.refineProgress.coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (ui.canCancelRgbd) {
+                    FilledTonalButton(onClick = onCancelRgbd) { Text("Cancel") }
+                }
                 if (ui.saveLine.isNotEmpty()) {
                     Text(ui.saveLine, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
@@ -1093,7 +1106,7 @@ internal fun SettingsPanel(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Close loops", style = MaterialTheme.typography.labelLarge)
                 Text(
-                    "After Stop, search for a return to a place already scanned.",
+                    "Look for revisited areas after Stop and during Optimize RGB-D.",
                     color = scheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                 )

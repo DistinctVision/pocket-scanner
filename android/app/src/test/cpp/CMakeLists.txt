@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.22)
+project(rgbd_tests LANGUAGES CXX)
+
+find_package(Eigen3 REQUIRED NO_MODULE)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc features2d)
+set(RGBD "${CMAKE_CURRENT_LIST_DIR}/../../main/cpp/rgbd")
+add_executable(rgbd_test rgbd_test.cpp "${RGBD}/matching.cpp" "${RGBD}/solver.cpp")
+target_compile_features(rgbd_test PRIVATE cxx_std_17)
+target_include_directories(rgbd_test PRIVATE "${RGBD}" ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(rgbd_test PRIVATE Eigen3::Eigen ${OpenCV_LIBS})
+enable_testing()
+add_test(NAME rgbd_test COMMAND rgbd_test)

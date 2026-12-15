@@ -129,8 +129,9 @@ class VkPreview(context: Context) : TextureView(context), TextureView.SurfaceTex
     ): Boolean {
         val loop = engine() ?: return false
         val poseCopy = pose.copyOf(16)
-        val depthCopy = depth.copyOf()
-        val colorCopy = color.copyOf()
+        // Forced rebuilds use immutable Held snapshots. Avoid queuing another full scan on the heap.
+        val depthCopy = if (force) depth else depth.copyOf()
+        val colorCopy = if (force) color else color.copyOf()
         loop.post {
             if (poseFrame.get() != null) drainPose()
             val handle = sharedHandle

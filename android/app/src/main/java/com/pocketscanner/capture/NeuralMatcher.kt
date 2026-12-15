@@ -28,16 +28,24 @@ internal class NeuralMatcher(
     }
 
     // Load the models at startup so the first lost frame only runs inference.
-    fun prepare(): Boolean = runOrDisable {
+    fun prepare(featuresOnly: Boolean = false): Boolean = runOrDisable {
         environment = OrtEnvironment.getEnvironment()
         OrtSession.SessionOptions().use { options ->
             options.setIntraOpNumThreads(2)
             options.setInterOpNumThreads(1)
             options.addConfigEntry("session.intra_op.allow_spinning", "0")
             extractor = environment.createSession(loadAsset("slam/xfeat.onnx"), options)
-            matcher = environment.createSession(loadAsset("slam/lighterglue.onnx"), options)
+            if (!featuresOnly) {
+                matcher = environment.createSession(loadAsset("slam/lighterglue.onnx"), options)
+            }
         }
     } != null
+
+    // Packed for the offline RGB-D worker. No pairwise transformer is needed there.
+    fun descriptors(pixels: ByteArray): FloatArray? = runOrDisable {
+        val features = extract(checkNotNull(extractor), pixels)
+        features.points + features.descriptors
+    }
 
     // Called on the Stella worker only when a lost frame is eligible for recovery.
     @Keep

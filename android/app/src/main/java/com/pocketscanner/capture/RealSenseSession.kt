@@ -53,6 +53,7 @@ data class CaptureUi(
     val phase: String = "idle",
     val refineDetail: String = "",
     val refineProgress: Float = 0f,
+    val canCancelRgbd: Boolean = false,
     val framesOnDisk: Boolean = false,
     val saving: Boolean = false,
     val colorBitmap: Bitmap? = null,
@@ -107,6 +108,8 @@ class RealSenseSession(
 
     @Volatile
     private var catalog: List<StreamRequest> = emptyList()
+
+    @Volatile
     private var preview: VkPreview? = null
     private val previewKind = AtomicInteger(0)
     private val colorLockedToPose = AtomicBoolean(false)
@@ -123,9 +126,11 @@ class RealSenseSession(
     private val volumeConfigured = AtomicBoolean(false)
     private val scanning = AtomicBoolean(false)
     private val scanDir = File(context.getExternalFilesDir(null), "scan-frames")
+    private val cancelRgbd = AtomicBoolean(false)
     private val meshCacheGate = Any()
     private val meshFrozen = AtomicBoolean(false)
-    private val packageUri = AtomicReference<Uri?>(null)
+    private class ReviewTarget(val uri: Uri, val savedHere: Boolean)
+    private val reviewTarget = AtomicReference<ReviewTarget?>(null)
 
     @Volatile
     private var mesh: MeshSync? = null
@@ -182,7 +187,8 @@ class RealSenseSession(
             try {
                 val stream = app.contentResolver.openOutputStream(uri)
                     ?: error("Could not open the file")
-                val count = stream.use { mesh?.writePackage(it, settings.get(), File(scanDir, "mesh.ply")) ?: 0 }
+                val cachedMesh = File(scanDir, "mesh.ply").takeIf { meshFrozen.get() && it.isFile }
+                val count = stream.use { mesh?.writePackage(it, settings.get(), cachedMesh) ?: 0 }
                 if (count <= 0) {
                     try {
                         DocumentsContract.deleteDocument(app.contentResolver, uri)
@@ -192,9 +198,9 @@ class RealSenseSession(
                     return@Thread
                 }
                 ScanLibrary.persist(app, uri)
-                packageUri.set(uri)
+                reviewTarget.set(ReviewTarget(uri, savedHere = true))
                 val mesh = File(scanDir, "mesh.ply")
-                if (mesh.isFile) mesh.copyTo(meshSidecar(uri), overwrite = true)
+                if (meshFrozen.get() && mesh.isFile) mesh.copyTo(meshSidecar(uri), overwrite = true)
                 val name = ScanLibrary.displayName(app, uri)
                 ScanLibrary.remember(app, uri, name, count)
                 publish { it.copy(saving = false, saveLine = "Saved $count frames", framesOnDisk = true) }
@@ -208,7 +214,7 @@ class RealSenseSession(
     fun loadPackage(uri: Uri, onReady: (Boolean) -> Unit) {
         val restorePhase = ui.phase
         scanning.set(false)
-        packageUri.set(uri)
+        reviewTarget.set(ReviewTarget(uri, savedHere = false))
         meshFrozen.set(false)
         mesh?.setTracking(false)
         publish { it.copy(phase = "refining", refineDetail = "Loading", refineProgress = 0.2f, saveLine = "") }
@@ -312,7 +318,7 @@ class RealSenseSession(
 
     fun beginScan(wipe: Boolean) {
         if (wipe) {
-            packageUri.set(null)
+            reviewTarget.set(null)
             meshFrozen.set(false)
             applyScan(settings.get())
             publish { it.copy(framesOnDisk = false, saveLine = "", refineDetail = "") }
@@ -379,6 +385,59 @@ class RealSenseSession(
         return true
     }
 
+    fun cancelRgbdOptimization() {
+        if (ui.canCancelRgbd) cancelRgbd.set(true)
+    }
+
+    fun optimizeRgbd() {
+        if (ui.phase != "review" || ui.saving || !ui.framesOnDisk) return
+        val source = mesh ?: return
+        val scan = settings.get()
+        cancelRgbd.set(false)
+        publish {
+            it.copy(
+                phase = "refining",
+                refineDetail = "Preparing RGB-D",
+                refineProgress = 0f,
+                canCancelRgbd = true,
+                saveLine = "",
+            )
+        }
+        Thread({
+            val detail = try {
+                synchronized(meshCacheGate) {
+                    val result = source.optimizeRgbd(
+                        loops = scan.closeLoops,
+                        loadAsset = { path -> context.assets.open(path).use { it.readBytes() } },
+                    ) { stage, progress ->
+                        check(alive.get() && source === mesh && !cancelRgbd.get()) { "RGB-D canceled" }
+                        publish { it.copy(refineDetail = stage, refineProgress = progress, canCancelRgbd = progress < .95f) }
+                    }
+                    // Old geometry must never seed training or be attached to a newly saved scan.
+                    reviewTarget.set(null)
+                    meshFrozen.set(false)
+                    File(scanDir, "mesh.ply").delete()
+                    // Drain all upserts before the UI polls the pending chunk count.
+                    check(source.rebuild(scan.reviewVoxelCm) && VkPreview.onGpu(false) { _, handle -> handle != 0L }) {
+                        "Poses updated, mesh preview unavailable"
+                    }
+                    Log.i(TAG, "RGB-D pairs=${result.pairs} distant=${result.distant} checked=${result.checked}")
+                    val sample = if (result.checked > 0) "${result.checked} test pairs" else "${result.pairs} fit pairs"
+                    String.format(Locale.US, "RGB-D %.2f → %.2f cm · %s", result.beforeCm, result.afterCm, sample)
+                }
+            } catch (error: Exception) {
+                if (!cancelRgbd.get()) Log.e(TAG, "RGB-D refinement", error)
+                error.message?.lineSequence()?.firstOrNull() ?: "RGB-D failed"
+            } catch (error: LinkageError) {
+                Log.e(TAG, "RGB-D library", error)
+                "RGB-D library unavailable"
+            }
+            if (alive.get() && source === mesh) {
+                publish { it.copy(phase = "review", refineDetail = detail, refineProgress = 1f, canCancelRgbd = false) }
+            }
+        }, "rgbd-refine").start()
+    }
+
     fun setSplatting(config: ScanSettings) {
         val current = settings.get()
         val share = config.validationPercent
@@ -403,7 +462,9 @@ class RealSenseSession(
     fun cacheReviewMesh(): Boolean {
         if (meshFrozen.get()) return true
         synchronized(meshCacheGate) {
-            if (!meshFrozen.compareAndSet(false, true)) return true
+            if (ui.phase != "review") return false
+            if (meshFrozen.get()) return true
+            val target = reviewTarget.get()
             scanDir.mkdirs()
             val tmp = File(scanDir, "mesh.ply.tmp")
             val ok = preview?.saveMesh(tmp.absolutePath) == true && tmp.length() > 16
@@ -420,13 +481,15 @@ class RealSenseSession(
                 Log.e(TAG, "mesh cache rename failed")
                 return false
             }
-            val uri = packageUri.get()
-            if (uri != null) dest.copyTo(meshSidecar(uri), overwrite = true)
+            if (target !== reviewTarget.get() || ui.phase != "review") return false
+            meshFrozen.set(true)
+            if (target != null) dest.copyTo(meshSidecar(target.uri), overwrite = true)
             Log.i(TAG, "mesh cache ${dest.length()} bytes")
             main.post { Toast.makeText(context, "Mesh saved", Toast.LENGTH_SHORT).show() }
-            if (uri != null) {
+            // Imported packages are read-only sources. Only append to a file created via Save.
+            if (target?.savedHere == true) {
                 try {
-                    ScanPackage.attachMesh(context, uri, dest)
+                    ScanPackage.attachMesh(context, target.uri, dest)
                 } catch (error: Exception) {
                     Log.w(TAG, "package mesh: ${error.message}")
                 }
@@ -520,7 +583,7 @@ class RealSenseSession(
         val collectCoverage = config.filterRedundantFrames
         val meshFile = File(scanDir, "mesh.ply")
         val haveSeed =
-            (meshFile.isFile && meshFile.length() > 16 &&
+            (meshFrozen.get() && meshFile.isFile && meshFile.length() > 16 &&
                 preview?.captureSeedFromFile(meshFile.absolutePath, cap, collectCoverage) == true) ||
                 preview?.captureSeed(cap, collectCoverage) == true
         if (!haveSeed) error("The mesh could not be read")
@@ -560,6 +623,7 @@ class RealSenseSession(
         } catch (error: Exception) {
             Log.e(TAG, "resume", error)
         }
+        mesh?.resumeLivePoses()
         scanning.set(true)
         mesh?.rebuild(settings.get().voxelCm)
         publish { it.copy(phase = "scanning", refineDetail = "", refineProgress = 0f) }
@@ -637,7 +701,7 @@ class RealSenseSession(
     private fun loop() {
         val tracker = StellaTracker(context) { sample ->
             val pose = sample.pose
-            if (pose != null && sample.state == "tracking") {
+            if (scanning.get() && pose != null && sample.state == "tracking") {
                 mesh?.setTracking(true)
                 mesh?.track(sample.timestampSec, pose)
             } else {
@@ -697,7 +761,7 @@ class RealSenseSession(
         val files = context.getExternalFilesDir(null)
         val dump = java.io.File(files, "mesh-dump")
         val fullFrames = java.io.File(files, "full-frames")
-        val meshSync = MeshSync(tracker, { preview }, dump, fullFrames)
+        val meshSync = MeshSync(tracker::copyKeyframes, { preview }, dump, fullFrames)
         meshSync.setRecording(recordFrames.get())
         mesh = meshSync
         meshSync.start()

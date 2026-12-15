@@ -60,7 +60,7 @@ data class ScanSettings(
  * timestamp shows up in the map.
  */
 class MeshSync(
-    private val tracker: StellaTracker,
+    private val copyKeyframes: () -> KeyframePoll,
     private val preview: () -> VkPreview?,
     private val dumpDir: File? = null,
     private val fullDir: File? = null,
@@ -72,6 +72,8 @@ class MeshSync(
     private val ring = LinkedHashMap<Long, Snap>()
     private val fullFiles = LinkedHashMap<Long, Stored>()
     private val held = HashMap<Int, Held>()
+    // A package and an offline solution have their own poses, independent of the live Stella map.
+    private var useStoredPoses = false
     private var lens: ViewLens? = null
     private val covered = HashMap<Int, Held>()
     private val missed = HashSet<Int>()
@@ -118,6 +120,7 @@ class MeshSync(
             ring.clear()
             fullFiles.clear()
             held.clear()
+            useStoredPoses = false
             covered.clear()
             missed.clear()
             bare.clear()
@@ -140,10 +143,11 @@ class MeshSync(
     }
 
     /** Drop the current mesh and integrate the stored keyframes at this voxel size. */
-    fun rebuild(voxelCm: Int) {
-        val depth = settings.get().depthMeters
-        preview()?.meshConfigure(voxelCm / 100f, depth)
-        adoptPoses()
+    fun rebuild(voxelCm: Int): Boolean {
+        val view = preview() ?: return false
+        if (!view.meshConfigure(voxelCm / 100f, settings.get().depthMeters)) return false
+        adoptPoses(view)
+        return true
     }
 
     fun setRecording(enabled: Boolean) {
@@ -254,6 +258,7 @@ class MeshSync(
             ring.clear()
             fullFiles.clear()
             held.clear()
+            useStoredPoses = false
             covered.clear()
             missed.clear()
             bare.clear()
@@ -286,7 +291,8 @@ class MeshSync(
     }
 
     fun oldestPose(): FloatArray? = synchronized(lock) {
-        held.entries.filter { it.key < COVER_ID_BASE }.minByOrNull { it.key }?.value?.pose?.copyOf()
+        held.entries.filter { it.key < COVER_ID_BASE && (!useStoredPoses || it.value.full != null) }
+            .minByOrNull { it.key }?.value?.pose?.copyOf()
     }
 
     fun writePackage(dest: java.io.OutputStream, scan: ScanSettings, mesh: File?): Int {
@@ -387,7 +393,6 @@ class MeshSync(
                 eye = ViewLens(frame.fx, frame.fy, frame.cx, frame.cy, frame.width, frame.height)
             }
         }
-        val scan = settings.get()
         val doomed = synchronized(lock) {
             val files = collectFullFiles()
             ring.clear()
@@ -396,51 +401,69 @@ class MeshSync(
             missed.clear()
             bare.clear()
             held.clear()
+            useStoredPoses = true
             for ((id, frame) in built) held[id] = frame
             lens = eye
             files
         }
         doomed.forEach { it.delete() }
-        if (!rebuildMesh) return built.size
-        val view = preview()
-        if (view != null) {
-            view.meshConfigure(scan.reviewVoxelCm / 100f, scan.depthMeters)
-            synchronized(lock) {
-                for ((id, frame) in held) {
-                    view.meshUpsert(
-                        id,
-                        frame.pose,
-                        frame.snap.depth,
-                        frame.snap.color,
-                        frame.snap.width,
-                        frame.snap.height,
-                        frame.snap.fx,
-                        frame.snap.fy,
-                        frame.snap.cx,
-                        frame.snap.cy,
-                        force = true,
-                    )
-                }
-            }
-        }
+        if (rebuildMesh) rebuild(settings.get().reviewVoxelCm)
         return built.size
     }
 
-    fun adoptPoses() {
-        val view = preview() ?: return
-        val poll = tracker.copyKeyframes()
+    /** Solve against an immutable snapshot. No partial results reach the mesh or training exporter. */
+    internal fun optimizeRgbd(
+        loops: Boolean,
+        loadAsset: (String) -> ByteArray,
+        progress: (String, Float) -> Unit,
+    ): RgbdRefiner.Result {
+        val frames = synchronized(lock) {
+            check(!acceptFrames.get()) { "Stop tracking before optimizing" }
+            held.filter { (id, frame) -> id < COVER_ID_BASE && frame.full != null }.toSortedMap()
+        }
+        check(frames.size >= 3) { "Need at least three full RGB-D frames" }
+        val result = RgbdRefiner(loadAsset, progress).use { worker ->
+            frames.values.forEachIndexed { index, frame ->
+                if (index % 4 == 0) progress("Reading RGB-D ${index + 1}/${frames.size}", .3f * index / frames.size)
+                val full = checkNotNull(frame.full)
+                val raw = readStored(full.file)
+                worker.add(
+                    frame.pose, full.width, full.height, full.fx, full.fy, full.cx, full.cy,
+                    raw.depthScale, raw.color, raw.colorStride, raw.depth, raw.depthStride,
+                )
+            }
+            worker.solve(loops)
+        }
+        progress("Rebuilding mesh", .95f)
         synchronized(lock) {
-            for (id in covered.keys.toList()) view.meshErase(id)
+            check(running.get() && !acceptFrames.get() && frames.all { (id, frame) -> held[id] === frame }) {
+                "Scan changed during optimization"
+            }
+            frames.entries.forEachIndexed { index, (id, frame) ->
+                val pose = result.poses.copyOfRange(index * 16, (index + 1) * 16)
+                held[id] = Held(frame.snap, pose, frame.full)
+            }
+            useStoredPoses = true
+        }
+        return result
+    }
+
+    fun resumeLivePoses() = synchronized(lock) { useStoredPoses = false }
+
+    private fun adoptPoses(view: VkPreview) {
+        val poll = if (synchronized(lock) { useStoredPoses }) null else copyKeyframes()
+        synchronized(lock) {
+            for (id in covered.keys) view.meshErase(id)
             covered.clear()
-            val live = HashSet<Int>()
-            for (keyframe in poll.frames) {
-                live.add(keyframe.id)
-                val heldFrame = held[keyframe.id] ?: continue
-                held[keyframe.id] = Held(heldFrame.snap, keyframe.pose.copyOf(), heldFrame.full)
-                upsertHeld(view, keyframe.id, held[keyframe.id]!!)
+            if (!useStoredPoses) {
+                for (keyframe in poll?.frames.orEmpty()) {
+                    val frame = held[keyframe.id] ?: continue
+                    held[keyframe.id] = Held(frame.snap, keyframe.pose.copyOf(), frame.full)
+                }
             }
             for ((id, frame) in held) {
-                if (id in live) continue
+                // A preview-only frame has no offline pose and would reintroduce the old surface.
+                if (useStoredPoses && frame.full == null) continue
                 upsertHeld(view, id, frame)
             }
         }
@@ -603,8 +626,9 @@ class MeshSync(
     }
 
     private fun sync() {
+        if (!acceptFrames.get()) return
         val view = preview() ?: return
-        val poll = tracker.copyKeyframes()
+        val poll = copyKeyframes()
         val current = poll.frames
         val doomed = ArrayList<File>()
         synchronized(lock) {
@@ -880,7 +904,7 @@ class MeshSync(
     ): Stored {
         val dir = fullDir ?: error("No frame directory")
         dir.mkdirs()
-        val dest = File(dir, "kept-$id.bin")
+        val dest = File(dir, "kept-${saveEpoch.get()}-$id.bin")
         writeStored(dest, color, colorStride, depth, depthStride, width, height, fx, fy, cx, cy, depthScale)
         return Stored(dest, width, height, colorStride, depthStride, fx, fy, cx, cy, depthScale)
     }

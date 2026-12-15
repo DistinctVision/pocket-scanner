@@ -47,6 +47,8 @@ class RefineActivity : ComponentActivity() {
                     },
                     onSettings = { openSettings() },
                     onBack = { leave() },
+                    onOptimize = created::optimizeRgbd,
+                    onCancelRgbd = created::cancelRgbdOptimization,
                     onSplat = {
                         startActivity(android.content.Intent(this, TrainActivity::class.java))
                         finish()
