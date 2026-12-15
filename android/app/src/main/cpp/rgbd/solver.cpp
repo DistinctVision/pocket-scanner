@@ -14,13 +14,14 @@ using Jacobian = Eigen::Matrix<double, 3, 6>;
 using Block = Eigen::Matrix<double, 6, 6>;
 using Poses = std::vector<Pose>;
 
+/// Derivative of a transformed point for a left pose increment, with translation before rotation.
 Jacobian action(const Point& p) {
     Jacobian j;
     j << 1, 0, 0, 0, p.z(), -p.y(), 0, 1, 0, -p.z(), 0, p.x(), 0, 0, 1, p.y(), -p.x(), 0;
     return j;
 }
 
-// Propagate two pixels of keypoint uncertainty and range-dependent axial noise.
+/// Propagate two pixels of keypoint uncertainty and range-dependent axial noise.
 Mat3 covariance(const Pose& pose, const Point& x, double focal) {
     Mat3 jac = pose.linear();
     jac.leftCols<2>() *= 2 * x.z() / focal;
@@ -28,6 +29,7 @@ Mat3 covariance(const Pose& pose, const Point& x, double focal) {
     return jac * jac.transpose();
 }
 
+/// Accumulates a 6×6 normal block and gradient for all residuals on a single camera pair.
 struct Terms {
     Block h = Block::Zero();
     Twist g = Twist::Zero();
@@ -43,8 +45,8 @@ struct Terms {
     }
 };
 
-// The two Jacobians have opposite signs for a shared linearization point.
-// Accumulate one block per pair, not a row per pixel. Camera zero fixes the gauge.
+/// Sparse normal system with camera zero fixed. Opposite Jacobians at a shared linearization
+/// point let the solver accumulate a single block per pair.
 class System {
     std::vector<Block> diagonal;
     std::vector<Eigen::Triplet<double>> blocks;
@@ -58,6 +60,7 @@ class System {
 
    public:
     explicit System(int n) : diagonal(n, Block::Zero()), rhs(Eigen::VectorXd::Zero(6 * (n - 1))) {}
+    /// Adds a pair with i less than j. The sparse solve reads only the lower triangle.
     void add(int i, int j, const Terms& t) {
         diagonal[i] += t.h;
         diagonal[j] += t.h;
@@ -65,6 +68,7 @@ class System {
         if (i) rhs.segment<6>(6 * (i - 1)) -= t.g;
         rhs.segment<6>(6 * (j - 1)) += t.g;
     }
+    /// Solves the damped system and applies left increments to every pose except the anchor.
     void update(Poses& poses) {
         for (int i = 1; i < int(poses.size()); ++i) {
             Block h = diagonal[i];
@@ -94,6 +98,8 @@ double intensity(const cv::Mat& gray, double u, double v) {
     return (1 - b) * ((1 - a) * top[0] + a * top[1]) + b * ((1 - a) * bottom[0] + a * bottom[1]);
 }
 
+/// Projects samples from one half-resolution view into the other and adds robust point-to-plane and
+/// brightness residuals for consistent depths.
 void dense(Terms& t, const Frame& from, const Frame& to, const Pose& a, const Pose& b, int iteration,
            std::mt19937& rng) {
     const auto& k = from.camera;
@@ -138,6 +144,7 @@ void dense(Terms& t, const Frame& from, const Frame& to, const Pose& a, const Po
     }
 }
 
+/// Returns the median Euclidean separation in metres across matched points on the selected edges.
 double medianError(const Poses& poses, const std::vector<const Edge*>& edges) {
     std::vector<double> errors;
     for (const Edge* edge : edges)

@@ -45,6 +45,7 @@ VkSampler makeSampler(VkDevice device, VkFilter filter) {
     return sampler;
 }
 
+/// Expands padded input rows to tightly packed RGBA for transfer to the presentation image.
 void expandRgb(const uint8_t* src, int width, int height, int stride, int format, uint8_t* dst) {
     const int channels = (format == kRgba8 || format == kBgra8) ? 4 : 3;
     if (stride < width * channels) stride = width * channels;

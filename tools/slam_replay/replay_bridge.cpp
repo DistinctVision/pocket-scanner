@@ -1,3 +1,6 @@
+/// @file
+/// C ABI for the Python replay driver. Callbacks run synchronously on the feeding thread.
+
 #include "slam_tracker.h"
 #include "stella_vslam/system.h"
 
@@ -8,10 +11,15 @@
 
 namespace {
 
+/// Synchronous CPU callback. Input buffers hold width × height grayscale bytes. Write at most
+/// max_pairs groups of four pixel coordinates and return the pair count, or a negative value on
+/// failure.
 using Matcher = int (*)(const uint8_t* reference, const uint8_t* current, int width, int height,
                         double reference_time, float* pairs, int max_pairs);
 constexpr int max_pairs = 256;
 
+/// ABI shared with the Python ctypes Frame. Keep field order and widths synchronized. The pose
+/// starts with a validity flag and a negative recovered_ms means no recovery event.
 struct ReplayFrame {
     const char* state;
     float pose[17];
@@ -24,6 +32,8 @@ struct ReplayFrame {
 
 } // namespace
 
+/// Starts a tracker owned by the caller. Returns null and writes a diagnostic into the supplied
+/// buffer on failure.
 extern "C" pocket::SlamTracker* pocket_replay_start(
     const char* vocabulary, const char* config, char* error, size_t error_size) {
     try {
@@ -34,6 +44,8 @@ extern "C" pocket::SlamTracker* pocket_replay_start(
     }
 }
 
+/// Borrows tightly packed 8-bit grayscale and 16-bit depth images for one frame at timestamp
+/// seconds. Returns zero on success, including tracking loss, or -1 on a bridge error.
 extern "C" int pocket_replay_feed(
     pocket::SlamTracker* tracker, uint8_t* gray, uint16_t* depth, int width, int height,
     double timestamp, Matcher matcher, ReplayFrame* frame, char* error, size_t error_size) {
@@ -74,6 +86,7 @@ extern "C" int pocket_replay_feed(
     }
 }
 
+/// Stops Stella and deletes the tracker. Passing a null handle is safe.
 extern "C" void pocket_replay_stop(pocket::SlamTracker* tracker) {
     if (tracker == nullptr) return;
     try {

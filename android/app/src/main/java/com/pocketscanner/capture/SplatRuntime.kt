@@ -36,6 +36,10 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/**
+ * Epoch mean color scores and inverse-depth loss. Optional depth MAE and RMSE are measured in
+ * metres over matched pixels.
+ */
 data class TrainMetric(
     val epoch: Int,
     val l1: Float,
@@ -48,6 +52,7 @@ data class TrainMetric(
     val depthCoverage: Float? = null,
 )
 
+/** Observable progress, metric history and preview for a training run. */
 data class TrainUi(
     val status: String = "Preparing",
     val epoch: Int = 0,
@@ -62,6 +67,10 @@ data class TrainUi(
     val runDir: String = "",
 )
 
+/**
+ * Coordinates one training worker across activity recreation. The worker owns file I/O and pass
+ * ordering while [VkPreview] serializes native GPU calls.
+ */
 internal object SplatRuntime {
     var ui by mutableStateOf(TrainUi())
         private set
@@ -69,6 +78,7 @@ internal object SplatRuntime {
     private val stop = AtomicBoolean(false)
     private var worker: Thread? = null
 
+    /** Starts a background run using the current capture session. */
     fun start(context: Context) {
         if (worker?.isAlive == true) return
         stop.set(false)
@@ -85,12 +95,21 @@ internal object SplatRuntime {
         }, "splat-train").also { it.start() }
     }
 
+    /**
+     * Requests cooperative cancellation. A run that has begun training can still export its current
+     * scene.
+     */
     fun requestStop() {
         stop.set(true)
     }
 
+    /** Whether a worker exists whose UI has not reached the finished state. */
     fun running(): Boolean = worker != null && !ui.finished
 
+    /**
+     * Reserves validation views before pruning, assigns stable GPU indices by frame ID and drives
+     * training, validation and export.
+     */
     private fun run(context: Context) {
         val session = CaptureRuntime.session
         val preview = VkPreview.current()
@@ -251,6 +270,7 @@ internal object SplatRuntime {
         worker = null
     }
 
+    /** Selects training views from native mesh coverage samples when available. */
     private fun selectFrames(
         train: List<TrainFrame>, coverage: FloatArray?, voxel: Float, includePolish: Boolean,
     ): SplatFrameSelector.Stages? {
@@ -278,6 +298,11 @@ internal object SplatRuntime {
         return selection
     }
 
+    /**
+     * Processes one batch at a single resolution. A PNG directory selects validation, which freezes
+     * Gaussian updates and measures after any per-view grid update. Returns null on cancellation or
+     * failure.
+     */
     private fun pass(
         context: Context,
         preview: VkPreview,
@@ -354,6 +379,7 @@ internal object SplatRuntime {
         )
     }
 
+    /** Renders interpolated camera poses along the recorded path into an MP4. */
     private fun encodeVideo(
         context: Context,
         preview: VkPreview,
@@ -430,6 +456,7 @@ internal object SplatRuntime {
         publish { it.copy(log = (it.log + line).takeLast(12)) }
     }
 
+    /** Records the schedule, split membership and retained coverage for reproducible comparisons. */
     private fun writeRun(
         dir: File,
         settings: ScanSettings,
@@ -497,6 +524,7 @@ internal object SplatRuntime {
         File(dir, "hyperparameters.json").writeText(json.toString(2))
     }
 
+    /** Appends one epoch and split to the run's JSON lines metric history. */
     private fun append(file: File, split: String, metric: TrainMetric, plan: SplatTrainingPlan, input: SplatFrameInput) {
         val row = JSONObject()
             .put("epoch", metric.epoch)
@@ -524,6 +552,7 @@ internal object SplatRuntime {
 
     private fun fmt(value: Float) = String.format(Locale.US, "%.3f", value)
 
+    /** Lists saved training run directories for the metrics screen. */
     fun runs(context: Context): List<File> {
             val root = context.getExternalFilesDir(null) ?: return emptyList()
             return root.listFiles { file -> file.isDirectory && file.name.startsWith("splat-") }
@@ -531,6 +560,7 @@ internal object SplatRuntime {
                 ?: emptyList()
         }
 
+    /** Returns training and validation series separately from the saved epoch log. */
     fun readMetrics(dir: File): Pair<List<TrainMetric>, List<TrainMetric>> {
             val file = File(dir, "metrics.jsonl")
             if (!file.isFile) return emptyList<TrainMetric>() to emptyList()
@@ -570,6 +600,7 @@ private fun latestImage(dir: File): Bitmap? {
     return BitmapFactorySafe.decode(file)
 }
 
+/** Decodes a saved validation image for the metrics preview. */
 private object BitmapFactorySafe {
     fun decode(file: File): Bitmap? = android.graphics.BitmapFactory.decodeFile(file.absolutePath)
 }
@@ -641,6 +672,7 @@ private fun quatOf(m: FloatArray): FloatArray {
     return q
 }
 
+/** Interpolates camera position and orientation between two row-major camera-to-world transforms. */
 private fun blendPose(a: FloatArray, b: FloatArray, t: Float): FloatArray {
     val qa = quatOf(a)
     val qb = quatOf(b)
@@ -682,6 +714,7 @@ private fun blendPose(a: FloatArray, b: FloatArray, t: Float): FloatArray {
     return out
 }
 
+/** Converts rendered RGB frames to encoder input and muxes the output into a video file. */
 private class VideoEncoder(private val width: Int, private val height: Int, dest: File) : AutoCloseable {
     private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     private val muxer = MediaMuxer(dest.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -699,6 +732,7 @@ private class VideoEncoder(private val width: Int, private val height: Int, dest
         codec.start()
     }
 
+    /** Queues a packed RGB frame and drains available encoded output. */
     fun write(rgb: ByteArray) {
         val index = codec.dequeueInputBuffer(10_000)
         if (index < 0) return
@@ -764,6 +798,7 @@ private class VideoEncoder(private val width: Int, private val height: Int, dest
     }
 }
 
+/** Foreground service for training progress and power management during a run. */
 class TrainService : Service() {
     private var wake: PowerManager.WakeLock? = null
 
@@ -797,23 +832,27 @@ class TrainService : Service() {
     }
 
     companion object {
+        /** Starts the foreground service for the lifetime of the training work. */
         fun start(context: Context) {
             val intent = Intent(context, TrainService::class.java)
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
         }
 
+        /** Updates the ongoing notification with the current epoch and pass fraction. */
         fun update(context: Context?, epoch: Int, epochs: Int, fraction: Float) {
             if (context == null) return
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.notify(TrainNotes.ID, TrainNotes.build(context, epoch, epochs, fraction))
         }
 
+        /** Requests service shutdown so its wake lock can be released. */
         fun stop(context: Context) {
             context.stopService(Intent(context, TrainService::class.java))
         }
     }
 }
 
+/** Creates the foreground training notification and its progress indicator. */
 private object TrainNotes {
     const val ID = 42
     private const val CHANNEL = "splat-train"

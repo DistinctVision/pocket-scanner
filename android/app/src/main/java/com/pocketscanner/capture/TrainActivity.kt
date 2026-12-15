@@ -52,6 +52,10 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import java.io.File
 
+/**
+ * Retains the shared capture runtime while observing a background training run. Back navigation is
+ * deferred while training is active.
+ */
 class TrainActivity : ComponentActivity() {
     private var retained = false
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -113,6 +117,7 @@ class TrainActivity : ComponentActivity() {
     }
 }
 
+/** Shows live pass progress, per-epoch charts and the latest validation preview. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TrainScreen(ui: TrainUi, onStop: () -> Unit, onBack: () -> Unit, onMetrics: () -> Unit) {

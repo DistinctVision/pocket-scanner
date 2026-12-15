@@ -40,8 +40,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
+/** Short device and connection summary for the capture screen. */
 private data class UsbStatus(val headline: String, val detail: String)
 
+/** Snapshot published to the UI across capture, refinement and review transitions. */
 data class CaptureUi(
     val headline: String = "Plug in the Realsense-sensor",
     val deviceLine: String = "",
@@ -61,6 +63,7 @@ data class CaptureUi(
     val selectedProfile: String = "",
 )
 
+/** Candidate combination of color and depth stream profiles for one pipeline start. */
 private data class StreamRequest(
     val label: String,
     val depthIndex: Int,
@@ -76,6 +79,7 @@ private data class StreamRequest(
     val colorEnabled: Boolean = true,
 )
 
+/** One device-advertised stream profile used to build compatible requests. */
 private data class VideoMode(
     val type: StreamType,
     val format: StreamFormat,
@@ -85,16 +89,20 @@ private data class VideoMode(
     val fps: Int,
 )
 
-/**
- * One camera thread owns the pipeline. The Vulkan preview draws YUYV color and
- * colorized depth; MJPEG is decoded to a bitmap because it is not a live view.
- */
+/** Exported views, voxel size in metres and optional packed world XYZ samples for frame selection. */
 data class SplatPrepared(
     val voxel: Float,
     val frames: List<TrainFrame>,
     val coverage: FloatArray?,
 )
 
+/**
+ * Owns the RealSense pipeline on the camera thread and coordinates [StellaTracker], [MeshSync] and
+ * [VkPreview]. Camera capture, pose estimation and Vulkan work run on separate workers.
+ *
+ * A live scan can pause mapping for review. Training takes over the GPU after exporting its inputs
+ * and stops capture until [resumeAfterSplat].
+ */
 class RealSenseSession(
     private val context: Context,
     private val onUi: (CaptureUi) -> Unit,
@@ -129,6 +137,10 @@ class RealSenseSession(
     private val cancelRgbd = AtomicBoolean(false)
     private val meshCacheGate = Any()
     private val meshFrozen = AtomicBoolean(false)
+    /**
+     * Document associated with the current review. Only documents saved here may receive a mesh
+     * update.
+     */
     private class ReviewTarget(val uri: Uri, val savedHere: Boolean)
     private val reviewTarget = AtomicReference<ReviewTarget?>(null)
 
@@ -145,6 +157,7 @@ class RealSenseSession(
     @Volatile
     private var ui = CaptureUi()
 
+    /** Restores display options and requests initial volume configuration for the attached view. */
     fun attachPreview(view: VkPreview?) {
         preview = view
         if (view == null) return
@@ -156,22 +169,28 @@ class RealSenseSession(
         }
     }
 
+    /** Detaches only if [view] is still current, so an old activity cannot unbind its replacement. */
     fun detachPreview(view: VkPreview) {
         if (preview === view) preview = null
     }
 
+    /** Returns the current capture, review and training settings. */
     fun scanSettings(): ScanSettings = settings.get()
 
+    /** Whether to display the frontier of the measured surface. */
     fun frontierEnabled(): Boolean = frontierOn.get()
 
+    /** Whether diagnostic frame dumps are enabled. */
     fun recordingEnabled(): Boolean = recordFrames.get()
 
+    /** Copies the lowest-ID stored keyframe pose, falling back to the live tracker. */
     fun firstKeyframePose(): FloatArray? {
         mesh?.oldestPose()?.let { return it }
         val frames = trackerRef?.copyKeyframes()?.frames ?: return null
         return frames.filter { it.id >= 0 }.minByOrNull { it.id }?.pose?.copyOf()
     }
 
+    /** Prefers live camera calibration and falls back to the lens restored from a package. */
     fun viewLens(): ViewLens? {
         val track = ui.track
         if (track != null && track.fx > 0f && track.width > 0) {
@@ -180,6 +199,10 @@ class RealSenseSession(
         return mesh?.storedLens()
     }
 
+    /**
+     * Writes a new document asynchronously and reports completion through [CaptureUi]. An empty
+     * export triggers an attempt to delete the destination.
+     */
     fun savePackage(uri: Uri) {
         publish { it.copy(saving = true, saveLine = "") }
         val app = context
@@ -211,6 +234,10 @@ class RealSenseSession(
         }, "scan-save").start()
     }
 
+    /**
+     * Pauses live synchronization, restores keyframes and tries the newest available review mesh
+     * before rebuilding. Invokes [onReady] on the main thread with the outcome.
+     */
     fun loadPackage(uri: Uri, onReady: (Boolean) -> Unit) {
         val restorePhase = ui.phase
         scanning.set(false)
@@ -271,29 +298,35 @@ class RealSenseSession(
         }, "scan-load").start()
     }
 
+    /** Updates the frontier display preference and the attached preview. */
     fun setFrontier(enabled: Boolean) {
         frontierOn.set(enabled)
         preview?.setFrontier(enabled)
         saveSettings()
     }
 
+    /** Toggles diagnostic dumps of frames submitted for mesh integration. */
     fun setRecording(enabled: Boolean) {
         recordFrames.set(enabled)
         mesh?.setRecording(enabled)
     }
 
+    /** Number of diagnostic frame records written by the active mesh worker. */
     fun recordedCount(): Int = mesh?.recordedCount() ?: 0
 
+    /** Selects the native preview mode and resets pose locking on return to color. */
     fun setPreviewKind(kind: Int) {
         val previous = previewKind.getAndSet(kind)
         if (kind == 0 && previous != 0) colorLockedToPose.set(false)
         preview?.setMode(kind)
     }
 
+    /** Submits a row-major camera-to-world pose and intrinsics in pixels for the review camera. */
     fun setView(pose: FloatArray, fx: Float, fy: Float, cx: Float, cy: Float, width: Int, height: Int) {
         preview?.setView(pose, fx, fy, cx, cy, width, height)
     }
 
+    /** Stops scanning, clears working frames and restarts tracking with the new settings. */
     fun applyScan(next: ScanSettings) {
         scanning.set(false)
         settings.set(next)
@@ -306,16 +339,22 @@ class RealSenseSession(
         }
     }
 
+    /** Requests a pipeline restart when [label] identifies an available stream combination. */
     fun selectProfile(label: String) {
         if (catalog.none { it.label == label }) return
         wantedLabel.set(label)
         streaming.set(false)
     }
 
+    /** Asks the capture worker to save a snapshot on a subsequent frame. */
     fun requestSnapshot() {
         snapshot.set(true)
     }
 
+    /**
+     * Enters live scanning. With [wipe], invalidates the previous review and resets working data
+     * first.
+     */
     fun beginScan(wipe: Boolean) {
         if (wipe) {
             reviewTarget.set(null)
@@ -327,6 +366,7 @@ class RealSenseSession(
         publish { it.copy(phase = "scanning", refineDetail = "", refineProgress = 0f) }
     }
 
+    /** Persists loop and voxel options. Changing options during review schedules a mesh rebuild. */
     fun updateRefine(closeLoops: Boolean, reviewVoxelCm: Int) {
         val next = settings.get().copy(closeLoops = closeLoops, reviewVoxelCm = reviewVoxelCm)
         settings.set(next)
@@ -338,6 +378,10 @@ class RealSenseSession(
         }
     }
 
+    /**
+     * Returns false if no scan is active. Otherwise starts an asynchronous map refinement and
+     * leaves mapping paused for review.
+     */
     fun stopAndRefine(): Boolean {
         if (!scanning.getAndSet(false)) return false
         meshFrozen.set(false)
@@ -385,10 +429,18 @@ class RealSenseSession(
         return true
     }
 
+    /**
+     * Requests cancellation at the next progress callback while the solution can still be
+     * discarded.
+     */
     fun cancelRgbdOptimization() {
         if (ui.canCancelRgbd) cancelRgbd.set(true)
     }
 
+    /**
+     * Refines full RGB-D keyframes from review on a worker. Once poses are committed, invalidates
+     * the previous mesh before rebuilding at review resolution.
+     */
     fun optimizeRgbd() {
         if (ui.phase != "review" || ui.saving || !ui.framesOnDisk) return
         val source = mesh ?: return
@@ -438,6 +490,7 @@ class RealSenseSession(
         }, "rgbd-refine").start()
     }
 
+    /** Validates and persists training options while preserving the active capture settings. */
     fun setSplatting(config: ScanSettings) {
         val current = settings.get()
         val share = config.validationPercent
@@ -458,7 +511,10 @@ class RealSenseSession(
         saveSettings()
     }
 
-    /** Writes the finished review mesh beside the keyframes and the opened scan. */
+    /**
+     * Caches the finished review mesh locally. Only a package created by this session is
+     * eligible for an in-place update. Success refers to the local cache.
+     */
     fun cacheReviewMesh(): Boolean {
         if (meshFrozen.get()) return true
         synchronized(meshCacheGate) {
@@ -573,11 +629,15 @@ class RealSenseSession(
         }
     }
 
+    /** Releases temporary capture data once training has independent copies. */
     fun releaseTrainingSources() {
         mesh?.releaseTrainingSources()
     }
 
-    /** Copies color views, reads the mesh, then stops the camera and frees the volume. */
+    /**
+     * Captures a native mesh seed and exports independent training views into [dir].
+     * On success the camera is stopped and the volume released. Resume with [resumeAfterSplat].
+     */
     fun beginSplatting(dir: File, config: ScanSettings): SplatPrepared {
         val cap = if (config.longSplatTraining) SplatTrainingPlan.LONG_BUDGET else config.gaussBudget
         val collectCoverage = config.filterRedundantFrames
@@ -599,6 +659,7 @@ class RealSenseSession(
         return SplatPrepared(voxel, frames, coverage)
     }
 
+    /** Returns to idle and restarts the camera and volume if capture was suspended. */
     fun resumeAfterSplat() {
         publish { it.copy(phase = "idle", framesOnDisk = false, saveLine = "", refineDetail = "", refineProgress = 0f) }
         volumeConfigured.set(false)
@@ -617,6 +678,7 @@ class RealSenseSession(
         worker = null
     }
 
+    /** Resumes live mapping and rebuilds at capture resolution using Stella poses. */
     fun backToScan() {
         try {
             trackerRef?.resumeMapping()
@@ -629,6 +691,7 @@ class RealSenseSession(
         publish { it.copy(phase = "scanning", refineDetail = "", refineProgress = 0f) }
     }
 
+    /** Discards working scan state and returns to idle with the current settings. */
     fun resetScan() {
         scanning.set(false)
         applyScan(settings.get())
@@ -637,6 +700,7 @@ class RealSenseSession(
         }
     }
 
+    /** Waits for the keyframe count to stabilize or for the bounded polling window to expire. */
     private fun waitForMapper() {
         val tracker = trackerRef ?: return
         var last = -1
@@ -654,12 +718,17 @@ class RealSenseSession(
         }
     }
 
+    /** Initializes RealSense and starts the camera worker if absent. */
     fun start() {
         if (worker != null) return
         RsContext.init(context.applicationContext)
         worker = Thread({ loop() }, "realsense-capture").also { it.start() }
     }
 
+    /**
+     * Requests camera shutdown, waits briefly for the worker and shuts down the shared Vulkan
+     * engine.
+     */
     fun stop() {
         alive.set(false)
         streaming.set(false)
@@ -668,6 +737,7 @@ class RealSenseSession(
         VkPreview.shutdown()
     }
 
+    /** Serializes state changes before posting the resulting snapshot to the main thread. */
     @Synchronized
     private fun publish(transform: (CaptureUi) -> CaptureUi) {
         ui = transform(ui)
@@ -804,6 +874,7 @@ class RealSenseSession(
         }
     }
 
+    /** Runs one stream configuration until a stop, profile change or device failure. */
     private fun streamUntilStopped(rs: RsContext, tracker: StellaTracker, align: Align) {
         val pipeline = Pipeline()
         val colorizer = Colorizer()
@@ -942,6 +1013,10 @@ class RealSenseSession(
         return modes
     }
 
+    /**
+     * Filters device profile combinations through pipeline resolution before offering them to the
+     * UI.
+     */
     private fun catalog(pipeline: Pipeline, modes: List<VideoMode>): List<StreamRequest> {
         val depth = modes
             .filter { it.type == StreamType.DEPTH && it.format == StreamFormat.Z16 }
@@ -1230,6 +1305,10 @@ class RealSenseSession(
         return "${info(CameraInfo.NAME)}  fw ${info(CameraInfo.FIRMWARE_VERSION)}  USB ${info(CameraInfo.USB_TYPE_DESCRIPTOR)}"
     }
 
+    /**
+     * Routes a frameset to preview, snapshot capture and tracking according to current session
+     * state.
+     */
     private fun consume(frames: FrameSet, colorizer: Colorizer, align: Align, tracker: StellaTracker) {
         val color = frames.first(StreamType.COLOR)
         val depth = frames.first(StreamType.DEPTH, StreamFormat.Z16)
@@ -1312,6 +1391,7 @@ class RealSenseSession(
         }
     }
 
+    /** Buffered color frame keyed by capture time for matching with a delayed pose. */
     private class PreviewColor(
         val timestampSec: Double,
         val data: ByteArray,
@@ -1327,6 +1407,10 @@ class RealSenseSession(
         }
     }
 
+    /**
+     * Finds a buffered color image for the delayed tracking pose, preferring an exact timestamp and
+     * allowing a gap of less than 50 ms.
+     */
     private fun takePreview(timestampSec: Double): PreviewColor? {
         synchronized(previewColorLock) {
             if (previewColors.isEmpty()) return null
@@ -1353,6 +1437,7 @@ class RealSenseSession(
         }
     }
 
+    /** Submits aligned frame data for tracking and mesh synchronization using the same capture time. */
     private fun offerAligned(frames: FrameSet, align: Align, tracker: StellaTracker) {
         var aligned: FrameSet? = null
         var ownsAligned = false
@@ -1474,6 +1559,7 @@ class RealSenseSession(
     companion object {
         private const val TAG = "pocket-capture"
 
+        /** Removes trailing data after the JPEG end marker when present. */
         fun trimJpeg(data: ByteArray): ByteArray {
             var end = data.size - 1
             while (end > 1) {
@@ -1485,6 +1571,10 @@ class RealSenseSession(
             return data
         }
 
+        /**
+         * Saves a JPEG and optional depth data through the storage API available on this Android
+         * version.
+         */
         fun saveCapture(context: Context, jpeg: ByteArray, depth: ByteArray?, note: String): String {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             return try {

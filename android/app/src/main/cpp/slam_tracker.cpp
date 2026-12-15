@@ -19,6 +19,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+/// Resizes luma for the matcher while depth and calibration remain on the full camera grid.
 cv::Mat model_image(const cv::Mat& gray) {
     cv::Mat resized;
     cv::resize(gray, resized, {neural_width, neural_height}, 0, 0, cv::INTER_AREA);

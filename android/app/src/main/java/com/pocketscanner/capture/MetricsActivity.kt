@@ -46,6 +46,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 
+/** Browses saved run metrics, validation images and rendered videos. */
 class MetricsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -137,6 +138,7 @@ private fun RunList(
     }
 }
 
+/** Displays the chosen run's metric history and preview artifacts alongside its configuration. */
 @Composable
 private fun RunDetail(dir: File, live: TrainUi, onBack: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -249,6 +251,7 @@ private fun RunDetail(dir: File, live: TrainUi, onBack: () -> Unit) {
     }
 }
 
+/** Presents a validation image in a dismissible full-screen viewer. */
 @Composable
 internal fun FullscreenImage(bitmap: ImageBitmap, onClose: () -> Unit) {
     Box(modifier = Modifier.fillMaxSize().background(Color.Black).belowSystemBars().clickable(onClick = onClose)) {
@@ -262,6 +265,7 @@ internal fun FullscreenImage(bitmap: ImageBitmap, onClose: () -> Unit) {
     }
 }
 
+/** Plays the exported run video in a dismissible full-screen viewer. */
 @Composable
 internal fun FullscreenVideo(file: File, onClose: () -> Unit) {
     Box(modifier = Modifier.fillMaxSize().background(Color.Black).belowSystemBars()) {

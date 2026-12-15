@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
+/** Aligned RGB-D stream calibration. Intrinsics use pixels and depthFactor is raw units per metre. */
 data class SlamCamera(
     val w: Int,
     val h: Int,
@@ -26,6 +27,7 @@ data class SlamCamera(
     val note: String,
 )
 
+/** Borrowed YUYV and Z16 buffers with byte strides and a common timestamp in seconds. */
 private class SlamFrame(
     val color: ByteArray,
     val width: Int,
@@ -38,6 +40,7 @@ private class SlamFrame(
     val timestampSec: Double,
 )
 
+/** Feature pyramid, depth cutoff and neural recovery settings for a native session. */
 data class SlamTuning(
     val minSize: Int = 500,
     val pyramidLevels: Int = 6,
@@ -45,21 +48,29 @@ data class SlamTuning(
     val neuralRecovery: Boolean = true,
 )
 
+/** Stella map ID, capture time and row-major 4×4 camera-to-world transform. */
 data class KeyframePose(
     val id: Int,
     val timestampSec: Double,
     val pose: FloatArray,
 )
 
+/** Synchronous progress callback from a native map refinement pass. */
 fun interface RefineCount {
+    /** Reports the traversal position and total, including skipped keyframes. */
     fun onCount(done: Int, total: Int)
 }
 
+/** Bounded map snapshot. When [complete] is false, absent IDs may still exist in the map. */
 class KeyframePoll(
     val frames: List<KeyframePose>,
     val complete: Boolean,
 )
 
+/**
+ * Tracking status and calibration for one observation. The pose is absent when tracking has no
+ * valid transform.
+ */
 class TrackSample(
     val state: String,
     val pose: FloatArray?,
@@ -75,8 +86,11 @@ class TrackSample(
 )
 
 /**
- * Owns the stella_vslam system. The camera thread only drops a frame into the slot.
- * feed_RGBD_frame runs here, so the USB loop is not blocked by ORB or the pose graph.
+ * Owns the Stella system. [offer] replaces a single pending frame so the USB thread can
+ * keep reading while the tracker runs feature extraction and pose estimation.
+ *
+ * The native lock serializes tracking, map snapshots, offline refinement and shutdown.
+ * Progress callbacks run synchronously on the thread performing refinement.
  */
 class StellaTracker(
     private val context: Context,
@@ -99,8 +113,10 @@ class StellaTracker(
         thread.start()
     }
 
+    /** Reports whether the worker is ready and its single pending slot is empty. */
     fun wantsFrame(): Boolean = ready.get() && pending.get() == null
 
+    /** Invalidates pending input and requests a new tracker generation with [next]. */
     fun updateTuning(next: SlamTuning) {
         tuning.set(next)
         generation.incrementAndGet()
@@ -108,6 +124,10 @@ class StellaTracker(
         pending.set(null)
     }
 
+    /**
+     * Copies up to 2048 map poses under the native lock. A full buffer is treated as potentially
+     * truncated.
+     */
     fun copyKeyframes(): KeyframePoll {
         val native = handle
         if (native == 0L) return KeyframePoll(emptyList(), true)
@@ -127,6 +147,10 @@ class StellaTracker(
         return KeyframePoll(frames, count < ids.size)
     }
 
+    /**
+     * Invalidates pending frames and requests a restart for the new camera, or disables tracking on
+     * null.
+     */
     fun configure(next: SlamCamera?) {
         camera.set(next)
         generation.incrementAndGet()
@@ -137,6 +161,10 @@ class StellaTracker(
         }
     }
 
+    /**
+     * Replaces the pending frame without waiting for tracking. Keep both arrays unchanged after
+     * submission.
+     */
     fun offer(
         color: ByteArray,
         width: Int,
@@ -153,6 +181,7 @@ class StellaTracker(
         )
     }
 
+    /** Stops accepting frames and waits up to five seconds for the tracking thread. */
     fun close() {
         running.set(false)
         ready.set(false)
@@ -240,30 +269,38 @@ class StellaTracker(
     private var trackFrames = 0
     private var trackWindowStart = System.nanoTime()
 
+    /** Drains and pauses mapping before offline graph refinement. */
     fun freezeMapping() {
         synchronized(nativeLock) {
             if (handle != 0L) nativeFreeze(handle)
         }
     }
 
+    /** Runs the local optimization sweep synchronously while holding the native lock. */
     fun localBundleAdjust(tick: RefineCount) {
         synchronized(nativeLock) {
             if (handle != 0L) nativeLocalBa(handle, tick)
         }
     }
 
+    /** Tests loop candidates and returns the number of graph corrections applied. */
     fun searchLoops(tick: RefineCount): Int {
         return synchronized(nativeLock) {
             if (handle == 0L) 0 else nativeSearchLoops(handle, tick)
         }
     }
 
+    /** Reactivates live mapping after review. */
     fun resumeMapping() {
         synchronized(nativeLock) {
             if (handle != 0L) nativeResume(handle)
         }
     }
 
+    /**
+     * Feeds one frame through JNI. Slot zero of the pose buffer marks validity of the following 16
+     * floats.
+     */
     private fun feed(frame: SlamFrame) {
         val started = System.nanoTime()
         val state = try {
@@ -352,6 +389,7 @@ class StellaTracker(
         return out
     }
 
+    /** Writes the camera calibration and tracker tuning used to start the native RGB-D system. */
     private fun writeConfig(model: SlamCamera, chosen: SlamTuning): File {
         val file = File(context.filesDir, "d435.yaml")
         file.writeText(

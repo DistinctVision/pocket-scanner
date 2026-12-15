@@ -10,6 +10,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
+/** Checks that pruning preserves measured parallax and respects the tighter polish pose limits. */
 class SplatFrameSelectorTest {
     @get:Rule
     val files = TemporaryFolder()

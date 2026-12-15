@@ -12,6 +12,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Takes over the shared preview for review, RGB-D refinement and scan export. Returning to capture
+ * resumes the live map.
+ */
 class RefineActivity : ComponentActivity() {
     private var session: RealSenseSession? = null
     private var preview: VkPreview? = null
@@ -76,6 +80,7 @@ class RefineActivity : ComponentActivity() {
         preview?.reclaim()
     }
 
+    /** Restores live scanning before closing the review activity. */
     private fun leave() {
         session?.backToScan()
         finishBack()

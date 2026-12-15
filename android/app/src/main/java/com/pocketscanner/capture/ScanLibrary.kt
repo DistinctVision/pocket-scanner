@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+/** Local index entry for a document URI with its frame count and save time in epoch milliseconds. */
 internal data class SavedScan(
     val name: String,
     val uri: String,
@@ -17,13 +18,16 @@ internal data class SavedScan(
     val frames: Int,
 )
 
+/** Serializes access to the local scan index and manages document permissions. */
 internal object ScanLibrary {
     private val lock = Any()
 
+    /** Returns indexed documents in descending save order. */
     fun list(context: Context): List<SavedScan> = synchronized(lock) {
         read(context).sortedByDescending { it.savedAt }
     }
 
+    /** Requests persistent read and write grants independently, tolerating unsupported grants. */
     fun persist(context: Context, uri: Uri) {
         val resolver = context.contentResolver
         try {
@@ -36,23 +40,27 @@ internal object ScanLibrary {
         }
     }
 
+    /** Removes the index entry, attempts to delete the actual document and releases its grants. */
     fun forget(context: Context, uri: Uri) = synchronized(lock) {
         write(context, read(context).filter { it.uri != uri.toString() })
         erase(context, uri)
     }
 
+    /** Clears the index and attempts to delete every listed document from its provider. */
     fun forgetAll(context: Context) = synchronized(lock) {
         val gone = read(context)
         write(context, emptyList())
         for (scan in gone) erase(context, Uri.parse(scan.uri))
     }
 
+    /** Replaces any entry for the same URI and updates its timestamp. */
     fun remember(context: Context, uri: Uri, name: String, frames: Int) = synchronized(lock) {
         val next = read(context).filter { it.uri != uri.toString() }.toMutableList()
         next.add(SavedScan(name, uri.toString(), System.currentTimeMillis(), frames))
         write(context, next)
     }
 
+    /** Reads the provider name with a URI segment or default filename as fallback. */
     fun displayName(context: Context, uri: Uri): String {
         val cursor = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
         cursor?.use {
@@ -121,6 +129,7 @@ internal object ScanLibrary {
     }
 }
 
+/** Requests a destination whose access can survive activity recreation. */
 internal class CreatePersistableDocument :
     ActivityResultContracts.CreateDocument("application/octet-stream") {
     override fun createIntent(context: Context, input: String): Intent {
@@ -132,6 +141,7 @@ internal class CreatePersistableDocument :
     }
 }
 
+/** Requests reusable access to an existing scan document. */
 internal class OpenPersistableDocument : ActivityResultContracts.OpenDocument() {
     override fun createIntent(context: Context, input: Array<String>): Intent {
         return super.createIntent(context, input).addFlags(

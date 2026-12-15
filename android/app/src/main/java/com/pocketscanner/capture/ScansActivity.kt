@@ -50,6 +50,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Opens stored packages into the shared capture session and routes completion back to review. */
 class ScansActivity : ComponentActivity() {
     private var retained = false
 
@@ -93,6 +94,7 @@ class ScansActivity : ComponentActivity() {
     }
 }
 
+/** Manages selection, import and deletion of saved scans and confirms replacement of an active scan. */
 @Composable
 private fun ScansScreen(
     scanning: Boolean,

@@ -1,3 +1,6 @@
+/// @file
+/// Preview, volume and trainer calls dispatched by the shared Kotlin Vulkan thread.
+
 #include "vk_preview.h"
 
 #include <android/native_window_jni.h>
@@ -5,6 +8,8 @@
 
 extern "C" {
 
+/// Transfers a native window reference to the preview and returns its opaque handle, or zero on
+/// failure.
 JNIEXPORT jlong JNICALL Java_com_pocketscanner_capture_VkPreview_nativeCreate(JNIEnv* env, jobject, jobject surface) {
     ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
     if (window == nullptr) return 0;
@@ -16,6 +21,7 @@ JNIEXPORT jlong JNICALL Java_com_pocketscanner_capture_VkPreview_nativeCreate(JN
     return reinterpret_cast<jlong>(preview);
 }
 
+/// Attaches a replacement surface to the existing renderer without creating a second device.
 JNIEXPORT jboolean JNICALL Java_com_pocketscanner_capture_VkPreview_nativeAdopt(
     JNIEnv* env, jobject, jlong handle, jobject surface) {
     auto* preview = reinterpret_cast<Preview*>(handle);
@@ -86,6 +92,8 @@ JNIEXPORT void JNICALL Java_com_pocketscanner_capture_VkPreview_nativeMeshConfig
     if (preview != nullptr) preview->meshConfigure(voxelSize, maxDepth);
 }
 
+/// Borrows aligned arrays for the duration of the call. Volume copies accepted frame data before JNI
+/// releases the arrays.
 JNIEXPORT void JNICALL Java_com_pocketscanner_capture_VkPreview_nativeMeshUpsert(
     JNIEnv* env, jobject, jlong handle, jint id, jfloatArray pose, jfloatArray depth, jbyteArray color,
     jint width, jint height, jfloat fx, jfloat fy, jfloat cx, jfloat cy, jboolean force) {
@@ -138,6 +146,7 @@ JNIEXPORT jboolean JNICALL Java_com_pocketscanner_capture_VkPreview_nativeRedraw
     return preview->redraw() ? JNI_TRUE : JNI_FALSE;
 }
 
+/// Returns packed nine-float seed rows and writes the voxel spacing to the first output slot.
 JNIEXPORT jfloatArray JNICALL Java_com_pocketscanner_capture_VkPreview_nativeCopySurface(
     JNIEnv* env, jobject, jlong handle, jfloatArray voxelOut) {
     auto* preview = reinterpret_cast<Preview*>(handle);
@@ -197,6 +206,8 @@ JNIEXPORT jboolean JNICALL Java_com_pocketscanner_capture_VkPreview_nativeCaptur
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+/// Consumes the coverage cache and copies its XYZ triples into a Java array, or returns null when
+/// empty.
 JNIEXPORT jfloatArray JNICALL Java_com_pocketscanner_capture_VkPreview_nativeTakeSeedCoverage(
     JNIEnv* env, jobject, jlong handle) {
     auto* preview = reinterpret_cast<Preview*>(handle);
@@ -260,6 +271,8 @@ JNIEXPORT jboolean JNICALL Java_com_pocketscanner_capture_VkPreview_nativeSplatI
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+/// Checks buffers against the active resolution and copies all eight metrics to Java only on
+/// success. Quality slots remain zero outside depth validation.
 JNIEXPORT jboolean JNICALL Java_com_pocketscanner_capture_VkPreview_nativeSplatStep(
     JNIEnv* env, jobject, jlong handle, jfloatArray rgb, jfloatArray depth, jfloatArray pose, jfloat fx, jfloat fy, jfloat cx, jfloat cy,
     jint view, jboolean updateGauss, jboolean updateGrid, jboolean metricsAfter, jfloatArray metrics) {
@@ -283,6 +296,8 @@ JNIEXPORT jboolean JNICALL Java_com_pocketscanner_capture_VkPreview_nativeSplatS
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+/// Reads the previous corrected image when requested. Only the raw render path uses the supplied
+/// camera to generate a new image.
 JNIEXPORT jbyteArray JNICALL Java_com_pocketscanner_capture_VkPreview_nativeSplatRender(
     JNIEnv* env, jobject, jlong handle, jfloatArray pose, jfloat fx, jfloat fy, jfloat cx, jfloat cy, jboolean corrected) {
     auto* preview = reinterpret_cast<Preview*>(handle);
@@ -311,6 +326,7 @@ JNIEXPORT jboolean JNICALL Java_com_pocketscanner_capture_VkPreview_nativeSplatW
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+/// Releases device resources and invalidates the handle. Call on the shared preview thread.
 JNIEXPORT void JNICALL Java_com_pocketscanner_capture_VkPreview_nativeDestroy(JNIEnv*, jobject, jlong handle) {
     auto* preview = reinterpret_cast<Preview*>(handle);
     if (preview == nullptr) return;

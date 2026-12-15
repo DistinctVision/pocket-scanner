@@ -16,6 +16,10 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.acos
 
+/**
+ * Training view with a row-major camera-to-world pose, intrinsics in pixels and file-backed images.
+ * RGB uses byte triples. Depth uses little-endian float metres with zero for missing samples.
+ */
 data class TrainFrame(
     val id: Int,
     val pose: FloatArray,
@@ -29,6 +33,10 @@ data class TrainFrame(
     val depth: File,
 )
 
+/**
+ * Capture, review and training parameters. Voxel sizes are in centimetres, the depth cutoff is in
+ * metres and the integration image has a 4:3 aspect ratio.
+ */
 data class ScanSettings(
     val voxelCm: Int = 8,
     val integrateWidth: Int = 160,
@@ -51,13 +59,17 @@ data class ScanSettings(
 ) {
     val integrateHeight: Int get() = integrateWidth * 3 / 4
 
+    /** Selects the parameters used when starting a Stella tracker generation. */
     fun tuning(): SlamTuning = SlamTuning(minSize, pyramidLevels, depthMeters, neuralRecovery)
 }
 
 /**
- * Stella keeps only sparse ORB depths. This thread snapshots the downsampled
- * depth and color we fed, then copies a keyframe into the GPU volume when its
- * timestamp shows up in the map.
+ * Associates Stella poses with dense RGB-D images by capture timestamp. The camera supplies
+ * reduced snapshots through [note], the save worker persists full frames and the sync worker
+ * queues volume edits on [VkPreview].
+ *
+ * IDs starting at one billion are temporary coverage views. They fill gaps in the live mesh
+ * and are excluded from package export, offline alignment and training.
  */
 class MeshSync(
     private val copyKeyframes: () -> KeyframePoll,
@@ -93,6 +105,7 @@ class MeshSync(
     private val saver = Thread(::saveLoop, "frame-save")
     private var loggedDrop = false
 
+    /** Clears the temporary full-frame directory and starts the synchronization and save workers. */
     fun start() {
         fullDir?.mkdirs()
         fullDir?.listFiles()?.forEach { it.delete() }
@@ -100,6 +113,7 @@ class MeshSync(
         saver.start()
     }
 
+    /** Requests both workers to stop and waits up to two seconds for each. */
     fun close() {
         running.set(false)
         thread.interrupt()
@@ -108,10 +122,12 @@ class MeshSync(
         saver.join(2000)
     }
 
+    /** Sets calibration for subsequent aligned frames. A null model suspends snapshot creation. */
     fun setCamera(next: SlamCamera?) {
         camera.set(next)
     }
 
+    /** Starts a fresh mesh, invalidates outstanding saves and deletes the previous working frames. */
     fun apply(next: ScanSettings) {
         settings.set(next)
         saveEpoch.incrementAndGet()
@@ -138,6 +154,7 @@ class MeshSync(
         preview()?.meshConfigure(next.voxelCm / 100f, next.depthMeters)
     }
 
+    /** Updates settings without discarding held frames or scheduling a rebuild. */
     fun replaceSettings(next: ScanSettings) {
         settings.set(next)
     }
@@ -150,6 +167,7 @@ class MeshSync(
         return true
     }
 
+    /** Enables diagnostic mesh dumps. Starting a recording resets its count and output. */
     fun setRecording(enabled: Boolean) {
         val was = recording.getAndSet(enabled)
         if (enabled && !was) {
@@ -158,8 +176,13 @@ class MeshSync(
         }
     }
 
+    /** Number of frames recorded in the current diagnostic dump. */
     fun recordedCount(): Int = recorded.get()
 
+    /**
+     * Clears [dir] and writes downsampled keyframes with a CSV pose index. Returns the number
+     * written.
+     */
     fun saveScan(dir: File): Int {
         val shots = synchronized(lock) {
             held.map { (id, frame) -> Triple(id, frame.pose.copyOf(), frame.snap) }
@@ -190,8 +213,10 @@ class MeshSync(
         return written
     }
 
+    /** Returns the lens retained from a restored package, if available. */
     fun storedLens(): ViewLens? = synchronized(lock) { lens }
 
+    /** Writes full RGB and metric depth in ID order, skipping coverage frames and unreadable files. */
     fun exportTraining(dest: File): List<TrainFrame> {
         dest.mkdirs()
         val shots = synchronized(lock) {
@@ -290,11 +315,13 @@ class MeshSync(
         return out
     }
 
+    /** Returns a copy of the earliest available keyframe pose for initializing review. */
     fun oldestPose(): FloatArray? = synchronized(lock) {
         held.entries.filter { it.key < COVER_ID_BASE && (!useStoredPoses || it.value.full != null) }
             .minByOrNull { it.key }?.value?.pose?.copyOf()
     }
 
+    /** Streams full keyframes and an optional PLY into [dest]. Returns zero when no shots qualify. */
     fun writePackage(dest: java.io.OutputStream, scan: ScanSettings, mesh: File?): Int {
         val shots = synchronized(lock) {
             held.entries
@@ -338,6 +365,10 @@ class MeshSync(
         return shots.size
     }
 
+    /**
+     * Consumes decoded frames from [feed] and installs their stored poses together. Set
+     * [rebuildMesh] to false when trying a cached PLY first.
+     */
     internal fun restore(rebuildMesh: Boolean, feed: ((PackageFrame) -> Unit) -> Unit): Int {
         saveEpoch.incrementAndGet()
         val built = ArrayList<Pair<Int, Held>>()
@@ -448,8 +479,13 @@ class MeshSync(
         return result
     }
 
+    /** Allows the next rebuild to use Stella poses again after offline review. */
     fun resumeLivePoses() = synchronized(lock) { useStoredPoses = false }
 
+    /**
+     * Replays the held frames with one pose source. Offline solutions exclude preview-only
+     * geometry.
+     */
     private fun adoptPoses(view: VkPreview) {
         val poll = if (synchronized(lock) { useStoredPoses }) null else copyKeyframes()
         synchronized(lock) {
@@ -485,16 +521,24 @@ class MeshSync(
         )
     }
 
+    /** Controls live map synchronization. Disabling it also discards the last coverage pose. */
     fun setTracking(active: Boolean) {
         acceptFrames.set(active)
         if (!active) trackedPose.set(null)
     }
 
+    /** Copies a camera-to-world pose for filling gaps between Stella keyframes. */
     fun track(timestampSec: Double, pose: FloatArray) {
         if (!acceptFrames.get()) return
         trackedPose.set(Tracked(timestampSec, pose.copyOf(16)))
     }
 
+    /**
+     * Pairs aligned YUYV and Z16 images with the tracker timestamp in seconds.
+     *
+     * The mesh snapshot is downsampled immediately. The bounded save queue retains the original
+     * byte arrays, so callers must leave them unchanged. Strides are in bytes.
+     */
     fun note(
         timestampSec: Double,
         color: ByteArray,
@@ -550,6 +594,10 @@ class MeshSync(
         }
     }
 
+    /**
+     * Consumes a matched snapshot, defers it while its full frame is being saved, or returns null
+     * on a miss.
+     */
     private fun takeGrab(timestampSec: Double): Take? {
         val key = matchKey(timestampSec) ?: return null
         if (!fullFiles.containsKey(key) && saving.contains(key)) return Take.Later
@@ -575,6 +623,10 @@ class MeshSync(
         }
     }
 
+    /**
+     * Prefers an exact timestamp match, then the nearest snapshot less than 50 ms away. Caller
+     * holds the map lock.
+     */
     private fun matchKey(timestampSec: Double): Long? {
         val bits = java.lang.Double.doubleToRawLongBits(timestampSec)
         if (ring.containsKey(bits)) return bits
@@ -592,6 +644,10 @@ class MeshSync(
         return if (found) bestKey else null
     }
 
+    /**
+     * Looks up a snapshot without consuming it so a later Stella keyframe can still claim the
+     * image.
+     */
     private fun peekSnap(timestampSec: Double): Snap? {
         val bits = java.lang.Double.doubleToRawLongBits(timestampSec)
         ring[bits]?.let { return it }
@@ -625,6 +681,10 @@ class MeshSync(
         }
     }
 
+    /**
+     * Reconciles published keyframes with buffered images. Only a complete, nonempty poll can
+     * retire missing IDs.
+     */
     private fun sync() {
         if (!acceptFrames.get()) return
         val view = preview() ?: return
@@ -756,6 +816,7 @@ class MeshSync(
         }
     }
 
+    /** Reduced images and scaled intrinsics retained for repeated mesh integration. */
     private class Snap(
         val depth: FloatArray,
         val color: ByteArray,
@@ -768,10 +829,13 @@ class MeshSync(
         val addedNs: Long,
     )
 
+    /** Latest live pose eligible to fill a gap in keyframe coverage. */
     private class Tracked(val timestampSec: Double, val pose: FloatArray)
 
+    /** A matched mesh snapshot and its optional full-resolution copy. */
     private class Grab(val snap: Snap, val full: Stored?)
 
+    /** Location and calibration of a full-resolution frame in temporary storage. */
     private class Stored(
         val file: File,
         val width: Int,
@@ -785,6 +849,7 @@ class MeshSync(
         val depthScale: Float,
     )
 
+    /** Borrowed capture buffers tagged with a scan generation to reject obsolete writes. */
     private class SaveJob(
         val epoch: Int,
         val bits: Long,
@@ -801,11 +866,15 @@ class MeshSync(
         val depthScale: Float,
     )
 
+    /** Distinguishes a frame awaiting disk I/O from one that can be consumed immediately. */
     private sealed class Take {
+        /** A snapshot whose full-resolution write has finished or was skipped. */
         class Ready(val grab: Grab) : Take()
+        /** A full frame is still being written. Leave its snapshot available for the next poll. */
         data object Later : Take()
     }
 
+    /** Images and last adopted pose for one keyframe or temporary coverage view. */
     private class Held(val snap: Snap, val pose: FloatArray, val full: Stored? = null)
 
     private fun collectFullFiles(): List<File> {
@@ -832,6 +901,10 @@ class MeshSync(
         }
     }
 
+    /**
+     * Writes outside the map lock, then rechecks the scan generation and publication time before
+     * indexing.
+     */
     private fun saveJob(job: SaveJob) {
         val dir = fullDir ?: return
         if (job.epoch != saveEpoch.get()) return
@@ -916,6 +989,7 @@ class MeshSync(
         private const val COVER_ID_BASE = 1_000_000_000
         private const val FRAME_MAGIC = 0x50534631
 
+        /** Decoded working-file buffers with byte strides and raw depth units per metre. */
         private class RawFrame(
             val color: ByteArray,
             val colorStride: Int,
@@ -977,6 +1051,7 @@ class MeshSync(
             }
         }
 
+        /** Builds a reduced RGB and metric depth snapshot with intrinsics in the reduced pixel grid. */
         private fun downsample(
             color: ByteArray,
             colorStride: Int,

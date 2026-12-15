@@ -8,6 +8,7 @@
 
 namespace {
 
+/// Logs a failed Vulkan operation and returns whether the call succeeded.
 bool ok(VkResult result, const char* what) {
     if (result == VK_SUCCESS) return true;
     LOGE("%s failed (%d)", what, static_cast<int>(result));

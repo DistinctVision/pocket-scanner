@@ -14,27 +14,33 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/** A world-space position or displacement in metres. */
 internal data class Vec3(val x: Float, val y: Float, val z: Float) {
     operator fun plus(other: Vec3) = Vec3(x + other.x, y + other.y, z + other.z)
     operator fun minus(other: Vec3) = Vec3(x - other.x, y - other.y, z - other.z)
     operator fun times(scale: Float) = Vec3(x * scale, y * scale, z * scale)
 
+    /** Euclidean separation in metres. */
     fun distanceTo(other: Vec3): Float {
         val d = this - other
         return sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
     }
 }
 
+/** Origin of a stationary world-space reference drawn over the preview. */
 internal data class Marker(val origin: Vec3)
 
+/** Places the marker 70 cm along the camera's positive Z axis. */
 internal fun markerInFront(pose: FloatArray): Marker {
     val camera = Vec3(pose[3], pose[7], pose[11])
     val forward = Vec3(pose[2], pose[6], pose[10])
     return Marker(camera + forward * 0.7f)
 }
 
+/** Reads translation from a row-major 4×4 camera-to-world matrix. */
 internal fun cameraPosition(pose: FloatArray) = Vec3(pose[3], pose[7], pose[11])
 
+/** Free camera position in metres and orientation angles in radians. */
 internal data class Look(
     val yaw: Float,
     val pitch: Float,
@@ -64,6 +70,7 @@ internal fun poseOf(look: Look): FloatArray {
     return pose
 }
 
+/** Moves along the current camera's forward and right axes, in metres. */
 internal fun fly(look: Look, forward: Float, strafe: Float): Look {
     val pose = poseOf(look)
     val right = Vec3(pose[0], pose[4], pose[8])
@@ -71,6 +78,7 @@ internal fun fly(look: Look, forward: Float, strafe: Float): Look {
     return look.copy(position = look.position + ahead * forward + right * strafe)
 }
 
+/** Applies angular deltas in radians and clamps pitch to keep the view upright. */
 internal fun lookAround(look: Look, yawDelta: Float, pitchDelta: Float): Look {
     return look.copy(
         yaw = look.yaw + yawDelta,
@@ -78,6 +86,7 @@ internal fun lookAround(look: Look, yawDelta: Float, pitchDelta: Float): Look {
     )
 }
 
+/** Rotates the view around its optical axis by [delta] radians. */
 internal fun rollBy(look: Look, delta: Float) = look.copy(roll = look.roll + delta)
 
 private const val PITCH_LIMIT = 1.2f
@@ -124,6 +133,7 @@ private fun mul3(left: FloatArray, right: FloatArray): FloatArray {
     return out
 }
 
+/** Draws tracked world references and camera motion in preview coordinates. */
 @Composable
 internal fun WorldOverlay(
     pose: FloatArray?,
@@ -211,6 +221,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPathMap(
     drawCircle(Color.White, radius = 4.dp.toPx(), center = head, style = Stroke(width = 1.dp.toPx()))
 }
 
+/** Uses the transposed rotation and inverse translation to map world points into the camera. */
 private fun invertRigid(worldFromCamera: FloatArray): FloatArray {
     val out = FloatArray(16)
     for (row in 0..2) {
@@ -228,6 +239,7 @@ private fun invertRigid(worldFromCamera: FloatArray): FloatArray {
     return out
 }
 
+/** Transforms a world point into camera space and projects it to a pixel when in front of the camera. */
 private fun project(cameraFromWorld: FloatArray, point: Vec3, fx: Float, fy: Float, cx: Float, cy: Float): Offset? {
     val x = cameraFromWorld[0] * point.x + cameraFromWorld[1] * point.y + cameraFromWorld[2] * point.z + cameraFromWorld[3]
     val y = cameraFromWorld[4] * point.x + cameraFromWorld[5] * point.y + cameraFromWorld[6] * point.z + cameraFromWorld[7]
@@ -236,6 +248,7 @@ private fun project(cameraFromWorld: FloatArray, point: Vec3, fx: Float, fy: Flo
     return Offset(fx * x / z + cx, fy * y / z + cy)
 }
 
+/** Maps image pixels to the preview while accounting for the fitted aspect ratio. */
 private fun imageToView(pixel: Offset, viewWidth: Float, viewHeight: Float, imageWidth: Float, imageHeight: Float): Offset {
     val viewAspect = viewWidth / viewHeight
     val frameAspect = imageWidth / imageHeight

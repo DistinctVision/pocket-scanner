@@ -18,6 +18,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
+/** Pinhole intrinsics in pixels at the given image dimensions. */
 data class ViewLens(
     val fx: Float,
     val fy: Float,
@@ -27,6 +28,7 @@ data class ViewLens(
     val height: Int,
 )
 
+/** Calibration, camera-to-world pose and working file for a lazily loaded export frame. */
 internal class ShotMeta(
     val id: Int,
     val pose: FloatArray,
@@ -40,6 +42,7 @@ internal class ShotMeta(
     val file: java.io.File,
 )
 
+/** Aligned YUYV and Z16 source buffers with independent byte strides. */
 internal class PackageShot(
     val id: Int,
     val pose: FloatArray,
@@ -56,6 +59,10 @@ internal class PackageShot(
     val z16Stride: Int,
 )
 
+/**
+ * Decoded RGB triples and packed little-endian Z16 with a row-major camera-to-world pose. Divide
+ * depth samples by [depthScale] to obtain metres.
+ */
 internal class PackageFrame(
     val id: Int,
     val width: Int,
@@ -70,16 +77,25 @@ internal class PackageFrame(
     val depth: ByteArray,
 )
 
+/** Package defaults for live and review voxel sizes in centimetres and raw depth units per metre. */
 internal class ScanHeader(
     val voxelCm: Int,
     val reviewVoxelCm: Int,
     val depthScale: Float,
 )
 
+/**
+ * Reads and writes Pocket Scanner v1 ZIP archives with a JSON manifest, PNG color, Z16 depth and an
+ * optional binary mesh.
+ */
 internal object ScanPackage {
+    /** Location of the PLY extracted from the most recently opened package, if present. */
     fun cachedMesh(context: Context): File = File(context.getExternalFilesDir(null), "packages/loaded-mesh.ply")
 
-    /** Copies mesh.bin into an already saved package. The original stays unchanged if the write fails. */
+    /**
+     * Replaces legacy and current mesh entries with mesh.ply in a staged archive.
+     * The final copy truncates the provider document and can leave it incomplete on failure.
+     */
     fun attachMesh(context: Context, uri: Uri, mesh: File) {
         val dir = File(context.getExternalFilesDir(null), "packages")
         dir.mkdirs()
@@ -112,6 +128,10 @@ internal object ScanPackage {
         source.delete()
     }
 
+    /**
+     * Loads one shot at a time from a nonempty list sharing one depth scale. Closing the ZIP also
+     * closes [dest].
+     */
     fun write(dest: OutputStream, scan: ScanSettings, shots: List<ShotMeta>, mesh: File?, load: (ShotMeta) -> PackageShot) {
         val depthScale = shots.first().depthScale
         val manifest = JSONObject()
@@ -155,6 +175,10 @@ internal object ScanPackage {
         }
     }
 
+    /**
+     * Stages the document locally, refreshes the extracted mesh cache and delivers frames in
+     * manifest order.
+     */
     fun read(context: Context, uri: Uri, prepare: (ScanHeader) -> Unit, accept: (PackageFrame) -> Unit) {
         val kept = File(context.getExternalFilesDir(null), "packages/loaded.pscan")
         kept.parentFile?.mkdirs()
@@ -179,6 +203,10 @@ internal object ScanPackage {
         }
     }
 
+    /**
+     * Calls [prepare] once before decoding frames into [accept]. The caller owns [zip]. A later
+     * invalid entry can fail after earlier frames were delivered.
+     */
     internal fun readFrames(zip: ZipFile, prepare: (ScanHeader) -> Unit, accept: (PackageFrame) -> Unit) {
         val manifestEntry = zip.getEntry("manifest.json") ?: error("Not a scan package")
         val manifest = JSONObject(zip.getInputStream(manifestEntry).bufferedReader().readText())
@@ -271,6 +299,7 @@ internal object ScanPackage {
         return (0xff shl 24) or (red shl 16) or (green shl 8) or blue
     }
 
+    /** Removes row padding from the Z16 payload without changing sensor units. */
     private fun packDepth(shot: PackageShot): ByteArray {
         val tight = shot.width * 2
         if (shot.z16Stride == tight && shot.z16.size == tight * shot.height) return shot.z16
@@ -309,6 +338,7 @@ internal object ScanPackage {
         return zip.getInputStream(entry).use { it.readBytes() }
     }
 
+    /** Checks whether a manifest path can be used as a frame entry. */
     private fun safeEntry(name: String): Boolean {
         return !name.startsWith("/") && !name.contains("..") && name.startsWith("frames/")
     }

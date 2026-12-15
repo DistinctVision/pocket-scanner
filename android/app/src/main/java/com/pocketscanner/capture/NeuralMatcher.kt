@@ -8,10 +8,15 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
+/**
+ * Worker-confined ONNX sessions for XFeat extraction and optional LighterGlue recovery. An
+ * inference failure disables this instance.
+ */
 internal class NeuralMatcher(
     private val loadAsset: (String) -> ByteArray,
     private val onFailure: (Throwable) -> Unit,
 ) : AutoCloseable {
+    /** Packed XY point pairs and one 64-float descriptor per retained point. */
     private data class Features(val points: FloatArray, val descriptors: FloatArray) {
         val count get() = points.size / 2
     }
@@ -27,7 +32,10 @@ internal class NeuralMatcher(
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
     }
 
-    // Load the models at startup so the first lost frame only runs inference.
+    /**
+     * Loads XFeat and, unless [featuresOnly] is set, LighterGlue. Returns false on initialization
+     * failure.
+     */
     fun prepare(featuresOnly: Boolean = false): Boolean = runOrDisable {
         environment = OrtEnvironment.getEnvironment()
         OrtSession.SessionOptions().use { options ->
@@ -41,13 +49,20 @@ internal class NeuralMatcher(
         }
     } != null
 
-    // Packed for the offline RGB-D worker. No pairwise transformer is needed there.
+    /**
+     * Extracts from 384×288 grayscale bytes. JNI expects all XY pairs followed by all 64-channel
+     * descriptors. Returns null when inference is unavailable.
+     */
     fun descriptors(pixels: ByteArray): FloatArray? = runOrDisable {
         val features = extract(checkNotNull(extractor), pixels)
         features.points + features.descriptors
     }
 
-    // Called on the Stella worker only when a lost frame is eligible for recovery.
+    /**
+     * Called by Stella during recovery. Caches the reference by [timestamp] and returns groups of
+     * reference x, y and current x, y in model pixels. Empty means no matches and null signals
+     * failure.
+     */
     @Keep
     fun match(reference: ByteArray, current: ByteArray, timestamp: Double): FloatArray? =
         runOrDisable {
@@ -62,6 +77,7 @@ internal class NeuralMatcher(
             else match(checkNotNull(matcher), first, second)
         }
 
+    /** Normalizes grayscale input and removes padded detections with nonpositive scores. */
     private fun extract(session: OrtSession, pixels: ByteArray): Features {
         require(pixels.size == WIDTH * HEIGHT)
         input.clear()
@@ -123,6 +139,7 @@ internal class NeuralMatcher(
         }
     }
 
+    /** Reports a runtime or linkage failure once and releases the sessions before returning null. */
     private inline fun <T> runOrDisable(block: () -> T): T? {
         if (disabled) return null
         val error = try {
@@ -137,6 +154,7 @@ internal class NeuralMatcher(
         return null
     }
 
+    /** Discards cached features and closes both ONNX sessions permanently. */
     override fun close() {
         disabled = true
         referenceFeatures = null

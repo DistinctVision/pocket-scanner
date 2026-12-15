@@ -36,6 +36,8 @@ constexpr int kKfPerChunk = 8;
 constexpr int kFlushChunks = 2;
 constexpr int kMaxImage = 320 * 240;
 
+/// Host layout of one depth integration dispatch. Camera rows and intrinsics correspond to the
+/// retained keyframe.
 struct IntegratePush {
     float row0[4];
     float row1[4];
@@ -50,6 +52,7 @@ struct IntegratePush {
     int32_t colorBase;
 };
 
+/// Per-chunk marching cubes constants, including output bounds and frontier visibility.
 struct McPush {
     float origin[3];
     float voxelSize;
@@ -61,6 +64,7 @@ struct McPush {
     int32_t pad0, pad1, pad2;
 };
 
+/// Display camera, aspect correction and rendering parameters shared with the mesh shaders.
 struct MeshPush {
     float row0[4];
     float row1[4];
@@ -74,6 +78,7 @@ static_assert(sizeof(IntegratePush) == 112, "integrate push");
 static_assert(sizeof(McPush) == 48, "mc push");
 static_assert(sizeof(MeshPush) == 96, "mesh push");
 
+/// Packs the low 21 bits of each signed chunk coordinate into a single lookup key.
 int64_t packKey(int x, int y, int z) {
     auto u = [](int v) { return static_cast<uint64_t>(static_cast<uint32_t>(v)) & 0x1fffffULL; };
     return static_cast<int64_t>(u(x) | (u(y) << 21) | (u(z) << 42));
@@ -1200,7 +1205,8 @@ void invalidateHost(VkCore* core, const Buffer& buf) {
     vkInvalidateMappedMemoryRanges(core->device, 1, &range);
 }
 
-// Weld shared marching-cubes vertices before spending the Gaussian budget.
+/// Welds vertices using voxel-relative precision and accumulates their colors and normals. Coverage
+/// collection can continue after the Gaussian seed budget fills.
 class MeshSeed {
     using Position = std::array<double, 3>;
     struct PositionHash {
@@ -1442,6 +1448,7 @@ struct PlyHeader {
     int faces = 0;
 };
 
+/// Reads the binary review mesh header used by both the trainer seed loader and the preview.
 bool readPlyHeader(FILE* in, PlyHeader& header) {
     char line[256];
     bool format = false;

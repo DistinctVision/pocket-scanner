@@ -9,6 +9,10 @@ internal class RgbdRefiner(
     loadAsset: (String) -> ByteArray,
     private val onProgress: (String, Float) -> Unit,
 ) : AutoCloseable {
+    /**
+     * One row-major camera-to-world matrix per input frame in insertion order. Median errors in
+     * centimetres use held-out pairs when [checked] is positive and fit pairs otherwise.
+     */
     class Result(val poses: FloatArray, stats: FloatArray) {
         val pairs = stats[0].toInt()
         val distant = stats[1].toInt()
@@ -23,6 +27,10 @@ internal class RgbdRefiner(
     private var handle = create()
     private var count = 0
 
+    /**
+     * Prepares an aligned frame synchronously. Supply a 4×4 camera-to-world pose, intrinsics in
+     * pixels, YUYV and Z16 byte buffers and strides in bytes. [depthScale] is raw units per metre.
+     */
     fun add(
         pose: FloatArray, width: Int, height: Int, fx: Float, fy: Float, cx: Float, cy: Float,
         depthScale: Float, color: ByteArray, colorStride: Int, depth: ByteArray, depthStride: Int,
@@ -39,14 +47,23 @@ internal class RgbdRefiner(
         count++
     }
 
+    /** JNI callback returning an empty array when only RootSIFT is available. */
     private fun features(gray: ByteArray): FloatArray = neural.descriptors(gray) ?: FloatArray(0)
 
+    /**
+     * Maps native matching and solver progress to the review UI. A callback exception aborts native
+     * work.
+     */
     private fun progress(stage: Int, done: Int, total: Int) {
         val ratio = done.toFloat() / total
         if (stage == 0) onProgress("Matching pairs $done/$total", .3f + .45f * ratio)
         else onProgress("Optimizing poses ${done + 1}/$total", .75f + .2f * ratio)
     }
 
+    /**
+     * Matches at least three prepared frames and solves with the first camera fixed. Enabling
+     * [loops] adds nonlocal candidates. Matching consumes descriptors, so solve only once.
+     */
     fun solve(loops: Boolean): Result {
         check(handle != 0L && count >= 3) { "Need at least three keyframes" }
         val stats = FloatArray(5)
@@ -55,6 +72,7 @@ internal class RgbdRefiner(
         return Result(poses, stats)
     }
 
+    /** Releases the native frame collection and the local feature extractor. */
     override fun close() {
         destroy(handle)
         handle = 0

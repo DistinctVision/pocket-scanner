@@ -13,6 +13,8 @@
 namespace rgbd {
 namespace {
 
+/// Back-projects keypoints whose 5×5 depth patch supports a stable depth estimate. Keeps the
+/// corresponding descriptor rows in the same order.
 Features lift(const std::vector<cv::Point2f>& pixels, const cv::Mat& desc, const cv::Mat& z16, double scale,
               Camera camera) {
     Features out;
@@ -32,6 +34,7 @@ Features lift(const std::vector<cv::Point2f>& pixels, const cv::Mat& desc, const
     return out;
 }
 
+/// Appends mutual descriptor matches that pass the nearest-neighbor ratio test.
 void mutual(const Features& a, const Features& b, float ratio, std::vector<Match>& pairs) {
     if (a.points.size() < 2 || b.points.size() < 2) return;
     // Both descriptor families have unit L2 norm. One score matrix serves both directions.
@@ -64,6 +67,7 @@ void mutual(const Features& a, const Features& b, float ratio, std::vector<Match
 }
 
 using Indices = std::vector<int>;
+/// Fits the rigid transform from first to second camera coordinates on the selected matches.
 Pose fit(const std::vector<Match>& pairs, const Indices& ids) {
     Point a = Point::Zero(), b = Point::Zero();
     for (int k : ids) {
@@ -84,6 +88,8 @@ Pose fit(const std::vector<Match>& pairs, const Indices& ids) {
     return pose;
 }
 
+/// Rejects weak pair geometry with three-point RANSAC, consensus refitting and a world-space
+/// consistency check against the initial poses.
 std::vector<Match> verify(const std::vector<Match>& pairs, const Frame& a, const Frame& b, bool distant,
                           unsigned seed) {
     const size_t minimum = distant ? 12 : 7;
@@ -140,6 +146,8 @@ std::vector<Match> verify(const std::vector<Match>& pairs, const Frame& a, const
     return inliers;
 }
 
+/// Builds temporal neighbors and optionally adds separated views with overlapping viewing
+/// directions.
 std::set<std::pair<int, int>> candidates(const std::vector<Frame>& frames, bool loops) {
     std::set<std::pair<int, int>> pairs;
     int n = int(frames.size());

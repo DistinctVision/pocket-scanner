@@ -1,3 +1,6 @@
+/// @file
+/// Single-use RGB-D refinement sessions owned by Kotlin RgbdRefiner instances.
+
 #include <jni.h>
 
 #include <stdexcept>
@@ -8,10 +11,12 @@ namespace {
 using Frames = std::vector<rgbd::Frame>;
 using Matrix = Eigen::Matrix<float, 4, 4, Eigen::RowMajor>;
 
+/// Unwinds native work when a callback raises, leaving the Java exception pending.
 void check(JNIEnv* env) {
     if (env->ExceptionCheck()) throw std::runtime_error("Java callback failed");
 }
 
+/// Preserves an existing Java exception or converts a native failure to IllegalStateException.
 void fail(JNIEnv* env, const std::exception& e) {
     if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), e.what());
 }
@@ -24,6 +29,7 @@ std::vector<jbyte> bytes(JNIEnv* env, jbyteArray src, int size) {
 }
 }  // namespace
 
+/// Allocates the per-session frame vector. The caller must pass the handle to destroy.
 extern "C" JNIEXPORT jlong JNICALL Java_com_pocketscanner_capture_RgbdRefiner_create(JNIEnv* env, jobject) {
     try {
         return reinterpret_cast<jlong>(new Frames());
@@ -33,11 +39,14 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_pocketscanner_capture_RgbdRefiner_cr
     }
 }
 
+/// Deletes the frame vector. Zero is safe after the Kotlin wrapper clears its handle.
 extern "C" JNIEXPORT void JNICALL Java_com_pocketscanner_capture_RgbdRefiner_destroy(JNIEnv*, jobject,
                                                                                      jlong handle) {
     delete reinterpret_cast<Frames*>(handle);
 }
 
+/// Copies strided YUYV and Z16 buffers for synchronous preparation. Only features, reduced images
+/// and calibration survive this call.
 extern "C" JNIEXPORT void JNICALL Java_com_pocketscanner_capture_RgbdRefiner_addFrame(
     JNIEnv* env, jobject self, jlong handle, jfloatArray pose, jint w, jint h, jfloat fx, jfloat fy,
     jfloat cx, jfloat cy, jfloat scale, jbyteArray color, jint colorStride, jbyteArray depth,
@@ -75,6 +84,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_pocketscanner_capture_RgbdRefiner_add
     }
 }
 
+/// Consumes descriptors and returns consecutive row-major 4×4 poses. The five output statistics are
+/// fit, distant and held-out pair counts followed by median errors in metres before and after
+/// optimization.
 extern "C" JNIEXPORT jfloatArray JNICALL Java_com_pocketscanner_capture_RgbdRefiner_finish(
     JNIEnv* env, jobject self, jlong handle, jboolean loops, jfloatArray stats) {
     try {

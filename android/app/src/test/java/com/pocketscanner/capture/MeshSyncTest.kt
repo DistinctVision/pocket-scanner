@@ -9,6 +9,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
+/** Exercises package replacement and failed optimization with disk-backed frames and no live camera. */
 class MeshSyncTest {
     @get:Rule
     val files = TemporaryFolder()

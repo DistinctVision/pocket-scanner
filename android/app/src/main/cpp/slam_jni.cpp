@@ -1,3 +1,6 @@
+/// @file
+/// Stella tracking and map access serialized by the Kotlin tracker lock.
+
 #include <jni.h>
 
 #include <algorithm>
@@ -30,6 +33,7 @@ jbyteArray copy_image(JNIEnv* env, const cv::Mat& gray) {
     return image;
 }
 
+/// Calls the Kotlin matcher synchronously with resized grayscale images and the reference timestamp.
 std::optional<std::vector<float>> match_features(
     JNIEnv* env, jobject matcher, const cv::Mat& reference, const cv::Mat& current,
     double reference_time) {
@@ -62,6 +66,7 @@ void throw_runtime(JNIEnv* env, const char* message) {
 
 } // namespace
 
+/// Starts a tracker owned by the Kotlin wrapper until nativeStop.
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeStart(JNIEnv* env, jobject, jstring vocab, jstring config) {
     const char* vocab_chars = env->GetStringUTFChars(vocab, nullptr);
@@ -85,6 +90,8 @@ Java_com_pocketscanner_capture_StellaTracker_nativeStart(JNIEnv* env, jobject, j
     }
 }
 
+/// Borrows aligned YUYV and Z16 arrays during tracking. Writes a validity flag and a row-major
+/// camera-to-world matrix into the 17-float output.
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeFeed(
     JNIEnv* env, jobject, jlong handle, jbyteArray color, jint width, jint height, jint stride,
@@ -151,6 +158,8 @@ Java_com_pocketscanner_capture_StellaTracker_nativeFeed(
     return env->NewStringUTF(line.c_str());
 }
 
+/// Copies a bounded suffix of the published map. Negative IDs mark unusable entries. A return value
+/// equal to capacity may mean earlier keyframes were truncated.
 extern "C" JNIEXPORT jint JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeCopyKeyframes(
     JNIEnv* env, jobject, jlong handle, jintArray ids, jdoubleArray times, jfloatArray poses) {
@@ -198,6 +207,7 @@ Java_com_pocketscanner_capture_StellaTracker_nativeCopyKeyframes(
 
 namespace {
 
+/// JNI callback context valid only on the originating thread during a synchronous refinement pass.
 struct RefineTick {
     JNIEnv* env;
     jobject listener;
@@ -274,6 +284,8 @@ Java_com_pocketscanner_capture_StellaTracker_nativeResume(JNIEnv* env, jobject, 
     }
 }
 
+/// Shuts down Stella and deletes the tracker. The caller must serialize this with all other handle
+/// access.
 extern "C" JNIEXPORT void JNICALL
 Java_com_pocketscanner_capture_StellaTracker_nativeStop(JNIEnv*, jobject, jlong handle) {
     auto* tracker = reinterpret_cast<Tracker*>(handle);

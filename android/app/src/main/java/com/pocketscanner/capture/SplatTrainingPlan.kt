@@ -2,6 +2,10 @@ package com.pocketscanner.capture
 
 import kotlin.random.Random
 
+/**
+ * Derives step counts and learning rate horizons from the selected profile. The long profile adds
+ * polish epochs after the main schedule and disables grid updates.
+ */
 internal class SplatTrainingPlan(
     val longTraining: Boolean,
     customEpochs: Int,
@@ -19,9 +23,14 @@ internal class SplatTrainingPlan(
     val meanSteps = mainEpochs * stepsPerEpoch
     val gridSteps = if (longTraining) 0 else meanSteps + (epochs / validationEvery) * validationCount
 
+    /** Checks the one-based epoch, including the final long-profile polish epoch. */
     fun validatesAt(epoch: Int): Boolean =
         epoch % validationEvery == 0 || (longTraining && epoch == epochs)
 
+    /**
+     * Cycles through a nonempty copy of [items]. Keep the iterator across epochs so fixed-size
+     * batches can span traversals. Long runs reshuffle deterministically.
+     */
     fun <T> trainingOrder(items: List<T>): Iterator<T> {
         require(items.isNotEmpty())
         return sequence {

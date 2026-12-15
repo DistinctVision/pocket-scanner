@@ -13,8 +13,8 @@ namespace {
 
 constexpr int min_inliers = 20;
 
+/// Maps model pixel centers back to the original camera grid.
 cv::Point2f full_resolution(float x, float y, cv::Size size) {
-    // Invert the half-pixel transform of cv::resize.
     return {(x + 0.5f) * size.width / neural_width - 0.5f,
             (y + 0.5f) * size.height / neural_height - 0.5f};
 }
@@ -23,6 +23,8 @@ bool in_image(cv::Point2f point, cv::Size size) {
     return point.x >= 0 && point.x < size.width && point.y >= 0 && point.y < size.height;
 }
 
+/// Returns median axial depth in metres, or zero for a missing center, a discontinuity or
+/// insufficient support in the 3×3 neighborhood.
 double sample_depth(const cv::Mat& depth, cv::Point2f point, double factor, double max_depth) {
     const int x = cvRound(point.x);
     const int y = cvRound(point.y);

@@ -19,6 +19,10 @@ internal class SplatFrameInput(
     private val depthX = IntArray(width) { (it * 2 + 1) * sourceWidth / (2 * width) }
     private val depthY = IntArray(height) { (it * 2 + 1) * sourceHeight / (2 * height) }
 
+    /**
+     * Overwrites the reusable buffers with normalized RGB and depth in metres. Downsampling
+     * averages color and takes the nearest depth sample. Missing depth files yield zeros.
+     */
     fun load(frame: TrainFrame) {
         val bytes = frame.rgb.readBytes()
         val stride = bytes.size / sourceHeight

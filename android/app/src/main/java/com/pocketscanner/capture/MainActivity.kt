@@ -98,6 +98,10 @@ import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.atan2
 
+/**
+ * Hosts live capture and retains a shared session after camera permission is granted. Reclaims the
+ * preview when another activity releases the surface.
+ */
 class MainActivity : ComponentActivity() {
     private var session: RealSenseSession? = null
     private var preview: VkPreview? = null
@@ -168,6 +172,10 @@ class MainActivity : ComponentActivity() {
         manager.setGameState(GameState(false, GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE))
     }
 
+    /**
+     * Acquires at most one session reference for this activity, even if permission is reported
+     * twice.
+     */
     private fun startSession() {
         if (retained) return
         retained = true
@@ -199,14 +207,17 @@ internal val Scheme = darkColorScheme(
     outline = Color(0xFF938F99),
 )
 
+/** Display choices for camera color, colorized depth and reconstructed geometry. */
 private enum class PreviewMode { Color, Depth, Mesh }
 
+/** Mutable review camera shared by the gesture handlers. */
 private class LookHolder {
     var look = Look(0f, 0f, 0f, Vec3(0f, 0f, 0f))
     var anchor: FloatArray? = null
     var holdAnchor = false
 }
 
+/** Converts touch input to movement and rotation of the free review camera. */
 private class LookGestures(private val holder: LookHolder, private val tick: MutableIntState) {
     fun flyBy(forward: Float, strafe: Float) {
         holder.holdAnchor = false
@@ -226,6 +237,7 @@ private class LookGestures(private val holder: LookHolder, private val tick: Mut
         tick.intValue++
     }
 
+    /** Preserves the original pose, including roll, until the first manual camera movement. */
     fun snap(pose: FloatArray) {
         holder.anchor = pose.copyOf()
         holder.look = lookFromPose(pose)
@@ -233,12 +245,14 @@ private class LookGestures(private val holder: LookHolder, private val tick: Mut
         tick.intValue++
     }
 
+    /** Uses the exact saved pose while anchored and the free camera after gesture input. */
     fun viewPose(): FloatArray {
         val saved = holder.anchor
         return if (holder.holdAnchor && saved != null) saved else poseOf(holder.look)
     }
 }
 
+/** Binds the live preview to capture state and delegates session actions to the host activity. */
 @Composable
 private fun ScanScreen(
     ui: CaptureUi,
@@ -437,6 +451,7 @@ private fun captureLine(ui: CaptureUi): String = buildString {
     if (ui.detachCount > 0) append("   drops ${ui.detachCount}")
 }
 
+/** Shows live chunk count and outstanding volume work using the latest published counters. */
 @Composable
 internal fun MeshWorkBadge(chunks: Int, pending: Int) {
     if (chunks <= 0 || pending <= 0) return
@@ -529,6 +544,7 @@ private fun ScanChrome(
     }
 }
 
+/** Offsets controls from system bars while allowing the preview to fill the screen. */
 @Composable
 internal fun Modifier.belowSystemBars(): Modifier {
     return windowInsetsPadding(
@@ -539,6 +555,10 @@ internal fun Modifier.belowSystemBars(): Modifier {
     )
 }
 
+/**
+ * Displays optimization progress and the navigable review mesh. Signals when mesh work settles so
+ * the host can cache the surface.
+ */
 @Composable
 internal fun RefineScreen(
     ui: CaptureUi,
@@ -784,6 +804,7 @@ private fun MenuButton(onClick: () -> Unit, enabled: Boolean = true) {
     }
 }
 
+/** Maps touch movement and twist to view rotation callbacks. */
 @Composable
 internal fun LookPad(onLook: (Float, Float) -> Unit, onRoll: (Float) -> Unit) {
     Box(
@@ -826,6 +847,7 @@ internal fun LookPad(onLook: (Float, Float) -> Unit, onRoll: (Float) -> Unit) {
     )
 }
 
+/** Reports drag motion for moving the review camera when navigation is enabled. */
 @Composable
 internal fun Trackball(enabled: Boolean, onDrag: (Float, Float) -> Unit) {
     val knob = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
@@ -959,6 +981,7 @@ private fun ProfileMenu(
     }
 }
 
+/** Edits capture, review and training settings through separate callbacks. */
 @Composable
 internal fun SettingsPanel(
     ui: CaptureUi,

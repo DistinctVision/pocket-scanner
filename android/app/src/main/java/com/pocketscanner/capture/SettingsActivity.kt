@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 
+/** Presents scanner settings while retaining the shared capture session. */
 class SettingsActivity : ComponentActivity() {
     private var retained = false
 

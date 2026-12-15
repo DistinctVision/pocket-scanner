@@ -47,6 +47,8 @@ constexpr int kGridCell = 12 * 8 * 16 * 16;
 constexpr int kScan = 128;
 constexpr int kLossLanes = 8192;
 
+/// Shader-compatible 64-byte row. Four float vectors hold mean and opacity logit, color and padding,
+/// XYZW rotation, then log scales and padding.
 struct Gauss {
     float meanOp[4];
     float colorPad[4];
@@ -110,6 +112,7 @@ struct SsimPush {
 const auto kDevice = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 const auto kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 const auto kStorage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+/// Records a one-time command buffer and waits for the shared queue before returning on success.
 template <class F>
 bool submit(VkCore* core, F record) {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -189,6 +192,7 @@ void bindAt(const VkCore* core, ComputeKernel& kernel, int binding, const Buffer
 
 } // namespace
 
+/// Device allocations and shader bindings for one run, including scratch space reused across views.
 struct SplatTrainer::Kernels {
     ComputeKernel project, countTiles, writeKeys, blendRgb, blendEd, blendRgbEd, backRgb, backEd, backRgbEd, depth, params, slice, tv, adam, adamGrid;
     ComputeKernel scanG, scanG2, scanG3, scanG4, addG, addG2, addG3;
@@ -418,8 +422,8 @@ bool SplatTrainer::buffers() {
 
 bool SplatTrainer::uploadGaussians(const float* verts, float voxel) {
     std::vector<Gauss> host(count);
-    // Opacity starts at 0.5, so the 1/255 contour sits at this many standard deviations.
-    // That contour reaches three quarters of the way to the next voxel.
+    // Set the tangent sigma so the 1/255 opacity contour reaches seedContour voxel widths.
+    // The long profile uses a wider contour to increase overlap between neighboring seeds.
     const float opacity = std::min(1.f - 1e-4f, std::max(1e-4f, hyper.seedOpacity));
     const float contour = std::sqrt(2.f * std::log(255.f * opacity));
     const float sigma = std::max(voxel * hyper.seedContour / contour, 1e-4f);

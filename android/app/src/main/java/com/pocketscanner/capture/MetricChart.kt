@@ -38,6 +38,7 @@ import com.patrykandpatrick.vico.core.cartesian.data.lineSeries
 import com.patrykandpatrick.vico.core.cartesian.layer.LineCartesianLayer
 import com.patrykandpatrick.vico.core.common.Fill
 
+/** Named series of epoch and value pairs for one training or validation split. */
 data class PlotLine(
     val label: String,
     val color: Color,
@@ -51,6 +52,7 @@ private val holdChartScroll = object : NestedScrollConnection {
     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset = available
 }
 
+/** Plots L1, SSIM, PSNR and positive Gaussian counts with a shared legend. */
 @Composable
 internal fun MetricColumn(lines: List<PlotLine>, height: androidx.compose.ui.unit.Dp) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {

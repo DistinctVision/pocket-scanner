@@ -31,6 +31,7 @@ namespace {
 
 using keyframe = stella_vslam::data::keyframe;
 
+/// Snapshots published keyframes that have yet to be marked for erasure.
 std::vector<std::shared_ptr<keyframe>> live_keyframes(stella_vslam::system* slam) {
     std::vector<std::shared_ptr<keyframe>> keyframes;
     slam->get_map_publisher()->get_keyframes(keyframes);
@@ -42,6 +43,7 @@ std::vector<std::shared_ptr<keyframe>> live_keyframes(stella_vslam::system* slam
     return live;
 }
 
+/// Computes the sparse dot product over visual words present in both frames.
 double bow_score(const stella_vslam::data::bow_vector& left, const stella_vslam::data::bow_vector& right) {
     auto i = left.begin();
     auto j = right.begin();
@@ -71,6 +73,8 @@ bool already_connected(const std::shared_ptr<keyframe>& query, const std::shared
     return neighbors.count(other) != 0;
 }
 
+/// Moves map points with their corrected neighborhood and records which keyframe supplied each
+/// correction.
 void move_neighbor_landmarks(const stella_vslam::module::keyframe_Sim3_pairs_t& before,
                              const stella_vslam::module::keyframe_Sim3_pairs_t& after,
                              std::unordered_map<unsigned int, unsigned int>& ref_keyframe) {
@@ -89,6 +93,8 @@ void move_neighbor_landmarks(const stella_vslam::module::keyframe_Sim3_pairs_t& 
     }
 }
 
+/// Applies the verified pose correction to the local neighborhood and optimizes the graph before
+/// adding the reciprocal loop edges.
 bool apply_loop(const std::shared_ptr<keyframe>& current, const std::shared_ptr<keyframe>& candidate,
                 const g2o::Sim3& world_to_current, stella_vslam::optimize::graph_optimizer& optimizer) {
     std::vector<std::shared_ptr<keyframe>> neighbors = current->graph_node_->get_covisibilities();

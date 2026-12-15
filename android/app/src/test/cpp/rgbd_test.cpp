@@ -9,8 +9,9 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+/// Verifies recovery of known drift on a textured plane with RootSIFT alone, both with and without
+/// loop candidates.
 void testAlignment(bool loops) {
-    // Repeated view of one textured plane, with accumulated odometry drift.
     cv::Mat gray(120, 160, CV_8U), z16(gray.size(), CV_16U, cv::Scalar(2000));
     cv::RNG(135).fill(gray, cv::RNG::UNIFORM, 0, 256);
     Frame first = prepare(Pose::Identity(), {145, 145, 80, 60}, gray, z16, 1000,
@@ -27,6 +28,7 @@ void testAlignment(bool loops) {
     require((result.distant > 0) == loops, "loop switch");
 }
 
+/// Checks that zero depth produces no lifted points and an empty graph cannot yield a solution.
 void testMissingDepth() {
     cv::Mat gray(120, 160, CV_8U), depth = cv::Mat::zeros(gray.size(), CV_16U);
     cv::RNG(135).fill(gray, cv::RNG::UNIFORM, 0, 256);

@@ -27,6 +27,10 @@ internal object SplatFrameSelector {
     const val POLISH_ROTATION = 8
     private val pairAngleTerm = (2 * (1 - cos(3 * PI / 180))).toFloat()
 
+    /**
+     * Retained views, excluded and unverifiable frame IDs, and surface support counts before and
+     * after pruning. Unverified frames remain in [train].
+     */
     data class Selection(
         val train: List<TrainFrame>,
         val droppedIds: List<Int>,
@@ -38,8 +42,10 @@ internal object SplatFrameSelector {
         val retainedParallaxSamples: Int,
     )
 
+    /** Independent main and optional polish selections computed from the same observations. */
     data class Stages(val main: Selection, val polish: Selection?)
 
+    /** Visible surface indices, ranges in metres and ranking scores for one training frame. */
     private data class Observation(
         val indices: IntArray,
         val distances: FloatArray,
@@ -47,7 +53,9 @@ internal object SplatFrameSelector {
         val sharpness: Double,
     )
 
+    /** Integer coordinates of a surface neighborhood used to bound local coverage loss. */
     private data class Patch(val x: Int, val y: Int, val z: Int)
+    /** Another view that provides parallax, with squared camera separation in square metres. */
     private data class Partner(val index: Int, val baselineSquared: Float)
 
     /** Returns null when the run is stopped. */
@@ -58,6 +66,10 @@ internal object SplatFrameSelector {
         stopped: () -> Boolean,
     ): Selection? = selectStages(frames, surface, voxel, includePolish = false, stopped = stopped)?.main
 
+    /**
+     * Projects packed world XYZ samples in metres once per frame, then prunes for each requested
+     * stage using its own pose limits. Returns null on cancellation.
+     */
     fun selectStages(
         frames: List<TrainFrame>,
         surface: FloatArray,
@@ -90,6 +102,7 @@ internal object SplatFrameSelector {
         return Stages(main, polish)
     }
 
+    /** Checks projected points against local depth neighborhoods and records supported ranges. */
     private fun observe(frame: TrainFrame, surface: FloatArray, stopped: () -> Boolean): Observation? {
         val raw = frame.depth.readBytes()
         val pixels = frame.width * frame.height
@@ -208,6 +221,7 @@ internal object SplatFrameSelector {
         return trace
     }
 
+    /** Visits shared points whose viewing rays have enough angular separation. */
     private inline fun forSharedParallax(
         lookup: FloatArray,
         other: Observation,
@@ -225,6 +239,10 @@ internal object SplatFrameSelector {
         }
     }
 
+    /**
+     * Tests removals in quality order while preserving nearby representatives and local and global
+     * coverage and parallax budgets.
+     */
     private fun prune(
         frames: List<TrainFrame>,
         patches: IntArray,

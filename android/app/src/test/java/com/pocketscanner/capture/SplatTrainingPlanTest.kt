@@ -10,6 +10,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
+/** Checks step budgets, view traversal and RGB-D resampling independently of the GPU. */
 class SplatTrainingPlanTest {
     @get:Rule
     val files = TemporaryFolder()
